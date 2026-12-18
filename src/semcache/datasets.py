@@ -57,8 +57,14 @@ def publish(*paths) -> None:
 
 
 def publish_run_dir() -> None:
-    """Upload everything in results/<RUN_ID>/ (figures and tables included)."""
-    storage.upload_dir(config.CONTAINER_RESULTS, config.run_results_dir(), f"{config.RUN_ID}/")
+    """Upload everything in results/<RUN_ID>/ (figures and tables included). The console screenshots and their
+    captions (screenshots/, screenshots.json) are added to S3 from CloudShell after the run, so S3 is their
+    source of truth and a local copy is never uploaded over them."""
+    run = config.run_results_dir()
+    for p in sorted(run.rglob("*")):
+        rel = p.relative_to(run).as_posix()
+        if p.is_file() and rel != "screenshots.json" and not rel.startswith("screenshots/"):
+            storage.upload(config.CONTAINER_RESULTS, p, f"{config.RUN_ID}/{rel}")
 
 
 def fetch_result_json(name: str) -> dict:

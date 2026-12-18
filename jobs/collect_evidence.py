@@ -168,7 +168,8 @@ def s3():
 def iam():
     i = c("iam")
     out = {}
-    for role in ["worker-role", "web-role", "task-role", "task-execution-role", "idle-stopper-role"]:
+    for role in ["worker-role", "web-role", "task-role", "task-execution-role", "idle-stopper-role",
+                 "eks-cluster-role", "eks-node-role", "eks-pod-role"]:
         name = f"{PROJECT}-{role}"
         try:
             att = i.list_attached_role_policies(RoleName=name)["AttachedPolicies"]
@@ -286,12 +287,50 @@ def containers():
                         "scan": (i.get("imageScanStatus") or {}).get("status")} for i in imgs]}
 
 
+def kubernetes():
+    """Amazon EKS layer (stack semcache-eks): cluster, managed node group, add-ons, Pod Identity, plus what
+    jobs/deploy_eks.sh and jobs/eks_hpa_test.py recorded with kubectl."""
+    eks = c("eks")
+    name = f"{PROJECT}-eks"
+    cl = eks.describe_cluster(name=name)["cluster"]
+    ngs = []
+    for ng in eks.list_nodegroups(clusterName=name)["nodegroups"]:
+        g = eks.describe_nodegroup(clusterName=name, nodegroupName=ng)["nodegroup"]
+        ngs.append({"name": ng, "status": g["status"], "instance_types": g.get("instanceTypes"),
+                    "ami_type": g.get("amiType"), "capacity_type": g.get("capacityType"),
+                    "scaling": g.get("scalingConfig"), "subnets": g.get("subnets"),
+                    "asg": [a["name"] for a in g.get("resources", {}).get("autoScalingGroups", [])]})
+    run = config.run_results_dir()
+    hpa = json.loads((run / "eks_hpa_summary.json").read_text()) if (run / "eks_hpa_summary.json").exists() else {}
+    stack_res = []
+    try:
+        cf = c("cloudformation")
+        for page in cf.get_paginator("list_stack_resources").paginate(StackName=f"{PROJECT}-eks"):
+            stack_res += [r["ResourceType"] for r in page["StackResourceSummaries"]]
+    except Exception as e:  # the worker may not be allowed to read the second stack
+        stack_res = [f"unavailable: {type(e).__name__}"]
+    return {"cluster": name, "version": cl["version"], "status": cl["status"],
+            "platform_version": cl.get("platformVersion"),
+            "endpoint_public": cl["resourcesVpcConfig"].get("endpointPublicAccess"),
+            "endpoint_private": cl["resourcesVpcConfig"].get("endpointPrivateAccess"),
+            "subnets": cl["resourcesVpcConfig"].get("subnetIds"),
+            "cluster_security_group": cl["resourcesVpcConfig"].get("clusterSecurityGroupId"),
+            "auth_mode": (cl.get("accessConfig") or {}).get("authenticationMode"),
+            "logging": [t for L in cl.get("logging", {}).get("clusterLogging", []) if L.get("enabled") for t in L["types"]],
+            "nodegroups": ngs, "addons": eks.list_addons(clusterName=name)["addons"],
+            "pod_identity": [{"namespace": a["namespace"], "service_account": a["serviceAccount"]}
+                             for a in eks.list_pod_identity_associations(clusterName=name)["associations"]],
+            "stack_resource_count": len(stack_res), "stack_resource_types": sorted(set(stack_res)),
+            "hpa_test": hpa}
+
+
 def main():
     envinfo.write_run_info("collect_evidence")
     ev = {"region": R, "collected_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
           "stack": section(stack), "instances": section(instances), "network": section(network),
           "s3": section(s3), "iam": section(iam), "scaling": section(scaling),
-          "monitoring": section(monitoring), "lambda": section(lambda_fn), "containers": section(containers)}
+          "monitoring": section(monitoring), "lambda": section(lambda_fn), "containers": section(containers),
+          "kubernetes": section(kubernetes)}
     out = config.run_results_dir() / "aws_evidence.json"
     out.write_text(json.dumps(ev, indent=2, default=str))
     bad = [k for k, v in ev.items() if isinstance(v, dict) and "error" in v]

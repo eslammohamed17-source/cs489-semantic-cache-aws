@@ -412,6 +412,58 @@ def main():
         with open(out / "tables.md", "a") as f:
             f.write("\n\n## Scalability test (Auto Scaling group behind the ALB)\n\n" + md_table(tload))
 
+    # ---- Figure 11: Kubernetes HorizontalPodAutoscaler on Amazon EKS (jobs/eks_hpa_test.py) ---------
+    try:
+        ht = datasets.fetch_result_csv("eks_hpa_timeline.csv")
+        hr = datasets.fetch_result_csv("eks_hpa_requests.csv")
+        hs = datasets.fetch_result_json("eks_hpa_summary.json")
+    except Exception as e:
+        ht = None
+        print(f"[fig] no EKS autoscaling results ({e})", flush=True)
+    if ht is not None and len(ht):
+        stop_min = hs["load_seconds"] / 60
+        fig, axes = plt.subplots(1, 3, figsize=(12, 3.4), sharex=True)
+        ax = axes[0]
+        ax.step(ht.t / 60, ht.desired_replicas, where="post", color=SERIES[1], label="desired (HPA)")
+        ax.step(ht.t / 60, ht.ready_pods, where="post", color=SERIES[0], label="ready pods")
+        ax.set_title("Gateway pods on Amazon EKS")
+        ax.set_ylim(0, max(ht.desired_replicas.max(), ht.ready_pods.max()) + 1)
+        ax.yaxis.set_major_locator(matplotlib.ticker.MaxNLocator(integer=True))
+        ax.legend(loc="lower right")
+        ax = axes[1]
+        cpu = ht.dropna(subset=["hpa_cpu_pct"])
+        ax.plot(cpu.t / 60, cpu.hpa_cpu_pct, color=SERIES[2])
+        ref_line(ax, y=60, label="HPA target 60% of the CPU request")
+        ax.set_title("Pod CPU (metrics-server, % of request)")
+        ax.set_ylim(bottom=0)
+        ax.yaxis.set_major_formatter(matplotlib.ticker.PercentFormatter(100))
+        ok = hr[hr.status == 200].copy()
+        ok["bin"] = (ok.t // 30) * 30
+        g = ok.groupby("bin")
+        ax = axes[2]
+        ax.plot(g.size().index / 60, g.size().values / 30, color=SERIES[0])
+        ax.set_title("Throughput through ALB :8081 (req/s)")
+        for a in axes:
+            a.set_xlabel("minutes since the start of the test")
+            ref_line(a, x=stop_min, label="load stopped", where=0.98)
+        save(fig, fig_dir, "fig11_eks_hpa.png")
+        rows = [("Concurrent clients", hs["clients"]), ("Load duration", f"{hs['load_seconds'] / 60:.0f} min"),
+                ("Requests answered (HTTP 200)", f"{hs['ok']:,} of {hs['requests']:,}"),
+                ("Throughput", f"{hs['throughput_rps']:.0f} req/s"),
+                ("Latency p50 / p95", "-" if hs["latency_ms"]["p50"] is None
+                 else f"{hs['latency_ms']['p50']:.0f} / {hs['latency_ms']['p95']:.0f} ms"),
+                ("Pods at start → max (HPA)", f"{hs['replicas_start']} → {hs['replicas_max']}"),
+                ("HPA scale-out decision after", "-" if hs["seconds_to_scale_out_decision"] is None
+                 else f"{hs['seconds_to_scale_out_decision'] / 60:.1f} min"),
+                ("Max pod CPU (% of request)", "-" if hs["max_hpa_cpu_pct"] is None else f"{hs['max_hpa_cpu_pct']:.0f}%"),
+                ("Pods that answered", hs["pods_that_answered"]),
+                ("Pods at the end (after cooldown)", hs["replicas_end"])]
+        thpa = pd.DataFrame(rows, columns=["Measure", "Value"])
+        thpa.to_csv(out / "table_eks_hpa.csv", index=False)
+        with open(out / "tables.md", "a") as f:
+            f.write("\n\n## Kubernetes autoscaling on Amazon EKS (HorizontalPodAutoscaler, ALB :8081)\n\n"
+                    + md_table(thpa))
+
     (out / "cost_model.json").write_text(json.dumps({
         "llm_model": llm_model, "tokens_per_llm_call": tok, "cost_per_call_usd": call_cost,
         "embed_cost_per_query_usd": embed_cost, "vm_hourly_usd": vm_hourly,

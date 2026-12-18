@@ -53,9 +53,11 @@ def group(label, x, y, w, h, kind, extra=""):
                "strokeColor=#D86613;fillColor=none;verticalAlign=top;align=center;fontColor=#D86613;dashed=1;"
                "spacingTop=25;labelBackgroundColor=#E6F6F7;",
         "box": "rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#545B64;fontColor=#232F3E;fontSize=11;",
+        "eks": "rounded=0;fillColor=none;strokeColor=#ED7100;dashed=1;verticalAlign=top;align=center;fontColor=#D05C17;"
+               "fontStyle=1;whiteSpace=wrap;html=1;labelBackgroundColor=#E6F6F7;spacingTop=2;fontSize=12;",
     }
     cid = _id()
-    CELLS.append(f'<mxCell id="{cid}" value="{esc(label)}" style="{GROUP if kind not in ("az", "sg", "box") else ""}'
+    CELLS.append(f'<mxCell id="{cid}" value="{esc(label)}" style="{GROUP if kind not in ("az", "sg", "box", "eks") else ""}'
                  f'{styles[kind]}{extra}" vertex="1" parent="1"><mxGeometry x="{x}" y="{y}" width="{w}" height="{h}" '
                  f'as="geometry"/></mxCell>')
     return cid
@@ -147,19 +149,19 @@ def build(ev: dict) -> str:
     users = resource("Users / team<br>(web browser)", 40, 300, "users", "general", 56)
     hf = group("Public dataset<br>Quora Question Pairs<br>(Hugging Face)", 20, 860, 120, 70, "box")
     # containers
-    group("AWS Cloud", 170, 20, 1500, 1010, "cloud")
-    group(f"Region {region} (Europe – Stockholm)", 190, 60, 1460, 950, "region")
-    group(f"VPC {net.get('vpc_cidr', '10.0.0.0/16')}", 220, 110, 900, 870, "vpc")
-    group(f"Availability Zone {az_a}", 240, 150, 420, 810, "az")
-    group(f"Availability Zone {az_b}", 680, 150, 420, 810, "az")
+    group("AWS Cloud", 170, 20, 1500, 1190, "cloud")
+    group(f"Region {region} (Europe – Stockholm)", 190, 60, 1460, 1130, "region")
+    group(f"VPC {net.get('vpc_cidr', '10.0.0.0/16')}", 220, 110, 900, 1050, "vpc")
+    group(f"Availability Zone {az_a}", 240, 150, 420, 990, "az")
+    group(f"Availability Zone {az_b}", 680, 150, 420, 990, "az")
     group(f"Public subnet {pa}", 260, 190, 380, 190, "public")
     group(f"Public subnet {pb}", 700, 190, 380, 190, "public")
-    group(f"Private subnet {va}", 260, 410, 380, 530, "private")
-    group(f"Private subnet {vb}", 700, 410, 380, 530, "private")
+    group(f"Private subnet {va}", 260, 410, 380, 710, "private")
+    group(f"Private subnet {vb}", 700, 410, 380, 710, "private")
     # gateways / load balancer
     igw = resource("Internet gateway", 646, 86, "internet_gateway", "network", 48, right=True)
     nat = resource("NAT gateway", 330, 250, "nat_gateway", "network", 52)
-    group("Security group: ALB<br>(TCP 80 / 8080 in)", 505, 222, 315, 146, "sg", "verticalAlign=bottom;spacingBottom=4;")
+    group("Security group: ALB<br>(TCP 80 / 8080 / 8081 in)", 505, 222, 315, 146, "sg", "verticalAlign=bottom;spacingBottom=4;")
     alb = resource("Application Load<br>Balancer (both<br>public subnets)", 646, 255, "application_load_balancer",
                    "network", 52, left=True)
     # Auto Scaling group with one gateway instance per AZ
@@ -177,6 +179,18 @@ def build(ev: dict) -> str:
              "volume", "storage", 34, right=True)
     group("Security group: task<br>(8000 from ALB only)", 730, 690, 320, 230, "sg")
     fg = service("ECS Fargate task<br>gateway container<br>(image from ECR)", 862, 752, "fargate", "compute", 56)
+    # Amazon EKS: managed node group in both private subnets running the gateway pods (Kubernetes)
+    kube = ev.get("kubernetes") or {}
+    ngk = (kube.get("nodegroups") or [{}])[0]
+    nt = (ngk.get("instance_types") or ["c7i-flex.large"])[0]
+    hpa = kube.get("hpa_test") or {}
+    eks_box = group(f"Amazon EKS cluster {kube.get('cluster', 'semcache-eks')} (Kubernetes {kube.get('version', '')}) · "
+                    f"managed node group {(ngk.get('scaling') or {}).get('desiredSize', 2)} × {nt}<br>"
+                    f"gateway Deployment · NodePort 30080 · HorizontalPodAutoscaler 2–4 pods", 280, 945, 780, 160, "eks")
+    group("Security group: EKS cluster<br>(NodePort 30080 from ALB only)", 320, 990, 230, 105, "sg")
+    group("Security group: EKS cluster<br>(NodePort 30080 from ALB only)", 790, 990, 230, 105, "sg")
+    resource(f"EKS node {nt}<br>gateway pod(s)", 335, 1035, "instance2", "compute", 46, right=True)
+    resource(f"EKS node {nt}<br>gateway pod(s)", 805, 1035, "instance2", "compute", 46, right=True)
     # gateway endpoint for S3 on the VPC edge (bottom right)
     gwe = resource("S3 gateway<br>endpoint", 1096, 906, "endpoints", "network", 48, bg=True)
 
@@ -188,13 +202,14 @@ def build(ev: dict) -> str:
     br = service(f"Amazon Bedrock<br>{config.BEDROCK_MODEL_ID}", xs[0], ys[1], "bedrock", "ai")
     service("Amazon ECR<br>gateway image<br>(pushed by the worker)", xs[1], ys[1], "ecr", "compute")
     service("Amazon ECS<br>cluster + service", xs[2], ys[1], "ecs", "compute")
-    service("AWS IAM<br>roles per instance /<br>task / Lambda", xs[0], ys[2], "identity_and_access_management", "security")
+    service("AWS IAM<br>roles per instance /<br>task / pod / Lambda", xs[0], ys[2], "identity_and_access_management", "security")
     service("AWS Secrets Manager<br>demo API key", xs[1], ys[2], "secrets_manager", "security")
     service("AWS Systems Manager<br>Run Command<br>(no SSH)", xs[2], ys[2], "systems_manager", "mgmt")
     lam = service("AWS Lambda<br>idle-stopper", xs[0], ys[3], "lambda", "compute")
     eb = service("Amazon EventBridge<br>every 15 min", xs[1], ys[3], "eventbridge", "integration")
     cfn = service("AWS CloudFormation<br>stack semcache", xs[2], ys[3], "cloudformation", "mgmt")
     cs = service("AWS CloudShell<br>deploy + control", xs[2], ys[4], "cloudshell", "general")
+    eks = service("Amazon EKS<br>control plane<br>(managed Kubernetes)", xs[1], ys[4], "eks", "compute")
 
     # data flow (explicit waypoints keep every arrow clear of labels)
     edge(users, igw, "1", "#8C4FFF", ex=0.5, ey=0, nx=0.75, ny=0, via=[(68, 48), (682, 48)])
@@ -202,8 +217,11 @@ def build(ev: dict) -> str:
     edge(igw, alb, "", "#8C4FFF", ex=0.5, ey=1, nx=0.5, ny=0)
     edge(alb, web_a, "2", "#8C4FFF", ex=0.5, ey=1, nx=0.5, ny=0, via=[(672, 395), (494, 395)])
     edge(alb, web_b, "", "#8C4FFF", ex=0.5, ey=1, nx=0.5, ny=0, via=[(672, 395), (964, 395)])
-    edge(alb, fg, ":8080", "#8C4FFF", dashed=True, ex=1, ey=0.5, nx=1, ny=0.5, via=[(1070, 281), (1070, 780)],
+    edge(alb, fg, ":8080", "#8C4FFF", dashed=True, ex=1, ey=0.5, nx=1, ny=0.5, via=[(1064, 281), (1064, 780)],
          lx=-0.62)
+    edge(alb, eks_box, ":8081", "#8C4FFF", dashed=True, ex=1, ey=0.8, nx=1, ny=0.4, via=[(1078, 297), (1078, 1009)],
+         lx=-0.85)
+    edge(eks, eks_box, "8", "#ED7100", dashed=True, ex=0, ey=0.5, nx=1, ny=0.75, via=[(1200, 838), (1200, 1065)])
     edge(web_b, br, "3", "#01A88D", ex=1, ey=0.5, nx=0, ny=0.5, via=[(1105, 569), (1105, 328)])
     edge(wk, gwe, "4", "#7AA116", both=True, ex=0.5, ey=1, nx=0, ny=0.5, via=[(356, 930)])
     edge(gwe, s3i, "", "#7AA116", both=True, ex=1, ey=0.5, nx=0, ny=0.5, via=[(1180, 930), (1180, 158)])
@@ -216,18 +234,20 @@ def build(ev: dict) -> str:
     edge(cw, sns, "alarm", "#E7157B", ex=1, ey=0.5, nx=0, ny=0.5)
     edge(cs, cfn, "7", "#E7157B", ex=1, ey=0.5, nx=1, ny=0.5, via=[(1600, 838), (1600, 668)])
     text("1 users → Internet gateway → Application Load Balancer (HTTP)   2 ALB → gateway instances of the Auto Scaling "
-         "group in both AZs (sticky sessions); :8080 → the same gateway on ECS Fargate   3 cache miss → Amazon Bedrock "
+         "group in both AZs (sticky sessions); :8080 → the same gateway on ECS Fargate; :8081 → the same Docker image as "
+         "Kubernetes pods on Amazon EKS   3 cache miss → Amazon Bedrock "
          "(outbound via the NAT gateway)   4 worker ↔ S3 through the S3 gateway endpoint   5 worker downloads the "
          "dataset and packages through the NAT gateway   6 EventBridge → Lambda stops the idle worker   "
-         "7 CloudShell → CloudFormation creates every resource. The worker builds the Docker image and pushes it to ECR; "
-         "Fargate pulls it. All instances and tasks send logs and metrics to CloudWatch (alarms → SNS), use IAM roles "
-         "(no keys), read the API key from Secrets Manager and are managed through Systems Manager (no SSH).",
-         220, 1040, 1450, 60, 12, "#232F3E")
+         "7 CloudShell → CloudFormation creates every resource   8 the EKS control plane schedules the pods on the "
+         "managed node group (HPA scales pods 2–4). The worker builds the Docker image and pushes it to ECR; Fargate and "
+         "EKS pull it. All instances, tasks and pods send metrics to CloudWatch (alarms → SNS), use IAM roles or EKS Pod "
+         "Identity (no keys), read the API key from Secrets Manager and are managed through Systems Manager (no SSH).",
+         220, 1220, 1450, 60, 12, "#232F3E")
 
     body = "".join(CELLS)
     return ('<mxfile host="semcache" type="device"><diagram name="AWS architecture" id="aws-arch">'
-            '<mxGraphModel dx="1700" dy="1100" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" '
-            'arrows="1" fold="1" page="1" pageScale="1" pageWidth="1700" pageHeight="1100" math="0" shadow="0">'
+            '<mxGraphModel dx="1700" dy="1300" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" '
+            'arrows="1" fold="1" page="1" pageScale="1" pageWidth="1700" pageHeight="1300" math="0" shadow="0">'
             f'<root><mxCell id="0"/><mxCell id="1" parent="0"/>{body}</root></mxGraphModel></diagram></mxfile>')
 
 

@@ -1,0 +1,251 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  CS489 Project 4 - Kubernetes layer: an Amazon EKS cluster (managed control plane) with a managed node group
+  in the two private subnets of the main stack, EKS Pod Identity for the gateway pods (least privilege, no keys),
+  and an ALB listener on port 8081 that sends traffic to the Kubernetes NodePort service. The gateway pods run
+  the same Docker image from Amazon ECR as ECS Fargate. Deployed by infra/aws/eks.sh after the main stack.
+
+Parameters:
+  Project: {Type: String, Default: semcache}
+  VpcId: {Type: AWS::EC2::VPC::Id}
+  PrivateSubnetA: {Type: AWS::EC2::Subnet::Id}
+  PrivateSubnetB: {Type: AWS::EC2::Subnet::Id}
+  AlbSecurityGroupId: {Type: AWS::EC2::SecurityGroup::Id}
+  WorkerSecurityGroupId: {Type: AWS::EC2::SecurityGroup::Id}
+  LoadBalancerArn: {Type: String}
+  LoadBalancerDns: {Type: String}
+  ServePolicyArn: {Type: String, Description: "Managed policy of the gateway: S3 config and model, Bedrock, metrics"}
+  WorkerRoleArn: {Type: String, Description: "Role of the batch worker that deploys the Kubernetes manifests"}
+  WorkerRoleName: {Type: String}
+  NodeInstanceType: {Type: String, Default: c7i-flex.large}
+  NodeCount: {Type: Number, Default: 2}
+  NodeMax: {Type: Number, Default: 3}
+  NodePort: {Type: Number, Default: 30080}
+  DemoIngressCidr: {Type: String, Default: 0.0.0.0/0}
+
+Resources:
+  # ------------------------------------------------------------------ IAM
+  ClusterRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${Project}-eks-cluster-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{Effect: Allow, Principal: {Service: eks.amazonaws.com}, Action: ["sts:AssumeRole", "sts:TagSession"]}]
+      ManagedPolicyArns: [arn:aws:iam::aws:policy/AmazonEKSClusterPolicy]
+      Tags: [{Key: Project, Value: !Ref Project}]
+
+  NodeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${Project}-eks-node-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{Effect: Allow, Principal: {Service: ec2.amazonaws.com}, Action: sts:AssumeRole}]
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonEKSWorkerNodePolicy
+        - arn:aws:iam::aws:policy/AmazonEKS_CNI_Policy
+        - arn:aws:iam::aws:policy/AmazonEC2ContainerRegistryReadOnly
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Tags: [{Key: Project, Value: !Ref Project}]
+
+  # The gateway pods get AWS credentials through EKS Pod Identity (no access keys, no node role reuse):
+  # only the service account semcache/semcache-gateway can assume this role.
+  PodRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${Project}-eks-pod-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{Effect: Allow, Principal: {Service: pods.eks.amazonaws.com}, Action: ["sts:AssumeRole", "sts:TagSession"]}]
+      ManagedPolicyArns: [!Ref ServePolicyArn]
+      Tags: [{Key: Project, Value: !Ref Project}]
+
+  # What the batch worker needs to deploy to the cluster and attach the node group to the ALB target group
+  WorkerEksPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: !Sub "${Project}-worker-eks"
+      Roles: [!Ref WorkerRoleName]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: ReadCluster
+            Effect: Allow
+            Action: ["eks:DescribeCluster", "eks:ListNodegroups", "eks:DescribeNodegroup", "eks:ListAddons",
+                     "eks:DescribeAddon", "eks:DescribeAddonVersions", "eks:CreateAddon", "eks:ListPodIdentityAssociations",
+                     "eks:DescribePodIdentityAssociation", "eks:ListAccessEntries"]
+            Resource: "*"
+          - Sid: AttachNodesToAlb
+            Effect: Allow
+            Action: autoscaling:AttachLoadBalancerTargetGroups
+            Resource: "*"
+            Condition: {StringEquals: {"aws:ResourceTag/eks:cluster-name": !Sub "${Project}-eks"}}
+          - Sid: ReadTargets
+            Effect: Allow
+            Action: ["elasticloadbalancing:DescribeTargetHealth", "elasticloadbalancing:DescribeTargetGroups",
+                     "autoscaling:DescribeAutoScalingGroups"]
+            Resource: "*"
+
+  # ------------------------------------------------------------------ cluster
+  Cluster:
+    Type: AWS::EKS::Cluster
+    Properties:
+      Name: !Sub "${Project}-eks"
+      RoleArn: !GetAtt ClusterRole.Arn
+      ResourcesVpcConfig:
+        SubnetIds: [!Ref PrivateSubnetA, !Ref PrivateSubnetB]
+        EndpointPublicAccess: true     # kubectl from CloudShell
+        EndpointPrivateAccess: true    # nodes and the worker reach the API inside the VPC
+      AccessConfig:
+        AuthenticationMode: API
+        BootstrapClusterCreatorAdminPermissions: true   # the account role that runs CloudFormation (console + CloudShell)
+      Logging:
+        ClusterLogging:
+          EnabledTypes: [{Type: api}, {Type: audit}, {Type: authenticator}]
+      Tags: [{Key: Project, Value: !Ref Project}]
+
+  WorkerAccessEntry:
+    Type: AWS::EKS::AccessEntry
+    Properties:
+      ClusterName: !Ref Cluster
+      PrincipalArn: !Ref WorkerRoleArn
+      Type: STANDARD
+      AccessPolicies:
+        - PolicyArn: arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy
+          AccessScope: {Type: cluster}
+
+  PodIdentityAgent:
+    Type: AWS::EKS::Addon
+    DependsOn: NodeGroup        # a DaemonSet: install it once nodes exist
+    Properties:
+      ClusterName: !Ref Cluster
+      AddonName: eks-pod-identity-agent
+      ResolveConflicts: OVERWRITE
+
+  GatewayPodIdentity:
+    Type: AWS::EKS::PodIdentityAssociation
+    DependsOn: PodIdentityAgent
+    Properties:
+      ClusterName: !Ref Cluster
+      Namespace: !Ref Project
+      ServiceAccount: !Sub "${Project}-gateway"
+      RoleArn: !GetAtt PodRole.Arn
+
+  # ------------------------------------------------------------------ nodes
+  NodeLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: !Sub "${Project}-eks-node"
+      LaunchTemplateData:
+        MetadataOptions: {HttpTokens: required, HttpPutResponseHopLimit: 2}   # IMDSv2; pods read the node's AZ
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs: {VolumeSize: 30, VolumeType: gp3, Encrypted: true, DeleteOnTermination: true}
+        TagSpecifications:
+          - ResourceType: instance
+            Tags: [{Key: Name, Value: !Sub "${Project}-eks-node"}, {Key: Project, Value: !Ref Project}, {Key: Role, Value: eks-node}]
+          - ResourceType: volume
+            Tags: [{Key: Name, Value: !Sub "${Project}-eks-node"}, {Key: Project, Value: !Ref Project}]
+
+  NodeGroup:
+    Type: AWS::EKS::Nodegroup
+    Properties:
+      ClusterName: !Ref Cluster
+      NodegroupName: !Sub "${Project}-nodes"
+      NodeRole: !GetAtt NodeRole.Arn
+      Subnets: [!Ref PrivateSubnetA, !Ref PrivateSubnetB]
+      AmiType: AL2023_x86_64_STANDARD
+      CapacityType: ON_DEMAND
+      InstanceTypes: [!Ref NodeInstanceType]
+      ScalingConfig: {MinSize: !Ref NodeCount, DesiredSize: !Ref NodeCount, MaxSize: !Ref NodeMax}
+      LaunchTemplate: {Id: !Ref NodeLaunchTemplate, Version: !GetAtt NodeLaunchTemplate.LatestVersionNumber}
+      Labels: {project: !Ref Project}
+      Tags: {Project: !Ref Project}
+
+  # ------------------------------------------------------------------ ALB :8081 -> Kubernetes NodePort service
+  EksTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub "${Project}-eks-tg"
+      VpcId: !Ref VpcId
+      Protocol: HTTP
+      Port: !Ref NodePort
+      TargetType: instance
+      HealthCheckPath: /healthz
+      HealthCheckIntervalSeconds: 15
+      HealthyThresholdCount: 2
+      Matcher: {HttpCode: "200"}
+      TargetGroupAttributes:
+        - {Key: stickiness.enabled, Value: "true"}
+        - {Key: stickiness.type, Value: lb_cookie}
+        - {Key: deregistration_delay.timeout_seconds, Value: "30"}
+      Tags: [{Key: Project, Value: !Ref Project}]
+
+  EksListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancerArn
+      Port: 8081
+      Protocol: HTTP
+      DefaultActions: [{Type: forward, TargetGroupArn: !Ref EksTargetGroup}]
+
+  AlbIngress8081:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref AlbSecurityGroupId
+      IpProtocol: tcp
+      FromPort: 8081
+      ToPort: 8081
+      CidrIp: !Ref DemoIngressCidr
+      Description: demo endpoint (Amazon EKS)
+
+  AlbEgressNodePort:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !Ref AlbSecurityGroupId
+      IpProtocol: tcp
+      FromPort: !Ref NodePort
+      ToPort: !Ref NodePort
+      CidrIp: 10.0.0.0/16
+      Description: to the Kubernetes NodePort on the EKS nodes
+
+  NodesFromAlb:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !GetAtt Cluster.ClusterSecurityGroupId
+      IpProtocol: tcp
+      FromPort: !Ref NodePort
+      ToPort: !Ref NodePort
+      SourceSecurityGroupId: !Ref AlbSecurityGroupId
+      Description: NodePort of the gateway service, from the ALB only
+
+  # The batch worker runs kubectl against the private API endpoint (deploy_eks job)
+  ApiFromWorker:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !GetAtt Cluster.ClusterSecurityGroupId
+      IpProtocol: tcp
+      FromPort: 443
+      ToPort: 443
+      SourceSecurityGroupId: !Ref WorkerSecurityGroupId
+      Description: Kubernetes API from the batch worker (kubectl)
+
+  # The worker tests the EKS endpoint through the public ALB (deploy_eks health check and HPA load test)
+  WorkerEgress8081:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !Ref WorkerSecurityGroupId
+      IpProtocol: tcp
+      FromPort: 8081
+      ToPort: 8081
+      CidrIp: 0.0.0.0/0
+      Description: to the ALB listener of the EKS gateway (tests)
+
+Outputs:
+  ClusterName: {Value: !Ref Cluster}
+  NodegroupName: {Value: !Sub "${Project}-nodes"}
+  EksUrl: {Value: !Sub "http://${LoadBalancerDns}:8081"}
+  EksTargetGroupArn: {Value: !Ref EksTargetGroup}
+  PodRoleArn: {Value: !GetAtt PodRole.Arn}
+  ClusterSecurityGroupId: {Value: !GetAtt Cluster.ClusterSecurityGroupId}

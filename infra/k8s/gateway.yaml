@@ -1,0 +1,111 @@
+# Kubernetes objects for the semantic-cache gateway on Amazon EKS (applied by jobs/deploy_eks.sh with envsubst).
+# Same Docker image as ECS Fargate (Amazon ECR). Traffic: ALB :8081 -> NodePort 30080 on the EKS nodes -> pods.
+# AWS credentials: EKS Pod Identity for the service account below (role semcache-eks-pod-role); no keys.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ${PROJECT}
+  labels: {app.kubernetes.io/part-of: ${PROJECT}}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ${PROJECT}-gateway
+  namespace: ${PROJECT}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ${PROJECT}-gateway
+  namespace: ${PROJECT}
+  labels: {app: ${PROJECT}-gateway}
+spec:
+  replicas: 2
+  revisionHistoryLimit: 3
+  selector:
+    matchLabels: {app: ${PROJECT}-gateway}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxUnavailable: 0, maxSurge: 1}
+  template:
+    metadata:
+      labels: {app: ${PROJECT}-gateway}
+    spec:
+      serviceAccountName: ${PROJECT}-gateway
+      securityContext: {runAsNonRoot: true, runAsUser: 10001}
+      topologySpreadConstraints:            # one replica per Availability Zone
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector: {matchLabels: {app: ${PROJECT}-gateway}}
+      containers:
+        - name: gateway
+          image: ${IMAGE}
+          imagePullPolicy: Always
+          ports: [{name: http, containerPort: 8000}]
+          env:
+            - {name: AWS_REGION, value: "${AWS_REGION}"}
+            - {name: S3_BUCKET, value: "${S3_BUCKET}"}
+            - {name: LLM_BACKEND, value: bedrock}
+            - {name: BEDROCK_MODEL_ID, value: "${BEDROCK_MODEL_ID}"}
+            - {name: CW_NAMESPACE, value: SemCache}
+            - {name: SERVICE_NAME, value: gateway-eks}
+            - {name: EKS_CLUSTER, value: "${PROJECT}-eks"}
+            - name: SEMCACHE_API_KEY
+              valueFrom: {secretKeyRef: {name: ${PROJECT}-api-key, key: key}}
+            - name: POD_NAME
+              valueFrom: {fieldRef: {fieldPath: metadata.name}}
+            - name: POD_NAMESPACE
+              valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
+            - name: NODE_NAME
+              valueFrom: {fieldRef: {fieldPath: spec.nodeName}}
+          resources:
+            requests: {cpu: 500m, memory: 1Gi}
+            limits: {memory: 2560Mi}
+          startupProbe:                      # the model is downloaded from S3 and loaded at start
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 10
+            failureThreshold: 60
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 20
+            failureThreshold: 3
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ${PROJECT}-gateway
+  namespace: ${PROJECT}
+spec:
+  type: NodePort
+  selector: {app: ${PROJECT}-gateway}
+  ports:
+    - {name: http, port: 80, targetPort: http, nodePort: 30080}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: ${PROJECT}-gateway
+  namespace: ${PROJECT}
+spec:
+  scaleTargetRef: {apiVersion: apps/v1, kind: Deployment, name: ${PROJECT}-gateway}
+  minReplicas: 2
+  maxReplicas: 4
+  metrics:
+    - type: Resource
+      resource: {name: cpu, target: {type: Utilization, averageUtilization: 60}}
+  behavior:
+    scaleDown: {stabilizationWindowSeconds: 120}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: ${PROJECT}-gateway
+  namespace: ${PROJECT}
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels: {app: ${PROJECT}-gateway}

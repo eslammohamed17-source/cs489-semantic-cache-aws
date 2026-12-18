@@ -1,6 +1,7 @@
-# Gateway image (bonus C1): built on the EC2 worker by jobs/build_image.sh, pushed to Amazon ECR and run
-# on ECS Fargate behind the ALB. Same code as the EC2 Auto Scaling group; credentials come from the ECS
-# task role, the API key from AWS Secrets Manager (injected by ECS), the config from S3.
+# Gateway image (bonus C1): built on the EC2 worker by jobs/build_image.sh and pushed to Amazon ECR.
+# The same image runs on ECS Fargate (ALB :8080) and on Amazon EKS / Kubernetes (ALB :8081,
+# infra/k8s/gateway.yaml). Credentials come from the ECS task role / EKS Pod Identity, the API key from
+# AWS Secrets Manager, the serving configuration from S3.
 FROM python:3.12-slim
 ENV PIP_NO_CACHE_DIR=1 PYTHONUNBUFFERED=1 \
     SEMCACHE_HOME=/opt/semcache HF_HOME=/opt/semcache/.hf \

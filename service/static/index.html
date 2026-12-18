@@ -128,7 +128,7 @@ async function ask() {
       ["  LLM", r.latency_ms.llm ? ms(r.latency_ms.llm) : "–"],
       ["tokens (in / out)", r.tokens.prompt + " / " + r.tokens.completion],
       ["cost of this request", usd(r.cost_usd)], ["money saved", usd(r.saved_usd)],
-      ["served by (EC2 / AZ)", r.served_by || "–"]];
+      ["served by (instance or pod / AZ)", r.served_by || "–"]];
     $("details").innerHTML = rows.map(([k, v]) => `<div>${esc(k)}</div><div>${esc(v)}</div>`).join("");
   } catch (e) { $("err").textContent = e.message; }
   $("askBtn").disabled = false; refresh();

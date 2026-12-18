@@ -19,7 +19,7 @@ INPUTS = ["data_stats.json", "finetune_stats.json", "embed_stats.json", "selecte
           "latency_summary.json", "cost_model.json", "table_main_full.csv", "table_eviction_hit_rate.csv",
           "eviction.csv", "hit_examples.csv", "env_finetune.json", "env_exp_latency.json", "service_config.json",
           "aws_evidence.json", "load_test_summary.json", "table_pair_classification.csv", "threshold_sweep.csv",
-          "screenshots.json", "image_build.json", "ecr_image.json"]
+          "screenshots.json", "image_build.json", "ecr_image.json", "eks_hpa_summary.json", "eks_healthz.json"]
 
 
 def sg_label(name: str) -> str:
@@ -64,6 +64,12 @@ def main():
     ds, ft, emb, sel = j("data_stats.json"), j("finetune_stats.json"), j("embed_stats.json"), j("selected_thresholds.json")
     lat, cost, ev, lsum = j("latency_summary.json"), j("cost_model.json"), j("aws_evidence.json"), j("load_test_summary.json")
     env_ft = j("env_finetune.json")
+    kube, hsum = (j("aws_evidence.json").get("kubernetes") or {}), j("eks_hpa_summary.json")
+    if "error" in kube:
+        kube = {}
+    kng = (kube.get("nodegroups") or [{}])[0]
+    k_type = (kng.get("instance_types") or ["c7i-flex.large"])[0]
+    k_nodes = (kng.get("scaling") or {}).get("desiredSize", 2)
     full, tev, evic, hits, tpc = c("table_main_full.csv"), c("table_eviction_hit_rate.csv"), c("eviction.csv"), \
         c("hit_examples.csv"), c("table_pair_classification.csv")
     figs = run / "figures"
@@ -212,7 +218,7 @@ def main():
     R.text("Fig. 1 shows the deployed system. A user's browser reaches the internet-facing Application Load Balancer "
            "(ALB) through the Internet gateway; the ALB sits in the two public subnets and forwards to the gateway "
            "instances of an Auto Scaling group in the two private subnets (and, on port 8080, to the same gateway "
-           "running as a container on ECS Fargate). For each prompt the gateway embeds the text, searches its FAISS "
+           "running as a container on ECS Fargate and, on port 8081, as Kubernetes pods on Amazon EKS). For each prompt the gateway embeds the text, searches its FAISS "
            "index and either returns the cached answer or calls Amazon Bedrock through the NAT gateway. The batch "
            "worker in a private subnet downloads the dataset through the NAT gateway, and reads and writes S3 through a "
            "gateway VPC endpoint; it prepares the data, fine-tunes the embedding model, runs all experiments, builds the "
@@ -221,7 +227,8 @@ def main():
            "it is idle. AWS CloudShell is the only control point: it deploys the CloudFormation stack and starts jobs "
            "through Systems Manager.")
     R.figure(arch, f"AWS architecture of the proposed system in {region}: VPC with a public and a private subnet in "
-                   "each of two Availability Zones, security groups, the Auto Scaling group, the worker, Fargate and the "
+                   "each of two Availability Zones, security groups, the Auto Scaling group, the worker, Fargate, the EKS "
+                   "node group and the "
                    "regional services, with the numbered data flow (drawn in draw.io with the AWS icon set).", wide=True)
     R.h2("B. Cloud Services Used")
     R.table("Cloud Services and Configuration", ["Service", "Purpose", "Configuration"], [
@@ -232,10 +239,14 @@ def main():
         ["EC2 Auto Scaling", "Gateway (cache) serving",
          f"{lt.get('instance_type', 'c7i-flex.large')} (2 vCPU, 4 GiB), min {asg.get('min', 2)} / max {asg.get('max', 4)}, "
          f"target CPU {int(float(pol.get('target') or 50))} %"],
-        ["Elastic Load Balancing (ALB)", "Public entry point", "internet-facing, 2 AZs, :80 → EC2, :8080 → Fargate, sticky"],
+        ["Elastic Load Balancing (ALB)", "Public entry point",
+         "internet-facing, 2 AZs, :80 → EC2, :8080 → Fargate, :8081 → EKS, sticky"],
         ["Amazon S3", "Raw / processed data, results", f"{s3.get('bucket', '-')}, {region}, Standard (+IA rule), versioned"],
         ["Amazon Bedrock", "LLM behind the cache", f"{llm}, on-demand, Converse API"],
         ["Amazon ECR + ECS Fargate", "Containerised gateway", "image scan on push; task 1 vCPU / 3 GiB, private subnets"],
+        ["Amazon EKS (Kubernetes)", "Container orchestration",
+         f"cluster {kube.get('cluster', 'semcache-eks')} (v{kube.get('version', '-')}), managed node group {k_nodes} × "
+         f"{k_type} in both private subnets; Deployment, NodePort service, HPA 2–4 pods, Pod Identity"],
         ["AWS Lambda + EventBridge", "Stop idle worker", f"Python 3.13, 128 MB, 60 s; every 15 min"],
         ["Amazon CloudWatch + SNS", "Logs, metrics, dashboard, alarms", "4 log groups (30 d), SemCache metrics, 3 alarms"],
         ["AWS IAM, Secrets Manager", "Roles, API key", "instance profiles, task and Lambda roles; generated key"],
@@ -265,7 +276,10 @@ def main():
              "gateway may read only the deploy/, results/ and model prefixes of S3, write only its own request logs, "
              "invoke only the one Bedrock model and publish metrics in its own namespace; the worker may write the data "
              "lake and update one ECS service; the Lambda may stop only instances tagged Project=semcache and "
-             "Role=worker. Per-member access: the template originally created a group semcache-team for one IAM user "
+             "Role=worker. On Amazon EKS the gateway pods get credentials through EKS Pod Identity: only the Kubernetes "
+             "service account semcache/semcache-gateway may assume semcache-eks-pod-role (the same serve policy), the "
+             "nodes have their own role, and cluster access is granted with EKS access entries (API mode, no aws-auth "
+             "map). Per-member access: the template originally created a group semcache-team for one IAM user "
              "per member, but this account type (an AWS free-plan project) denies iam:CreateGroup and iam:CreateUser "
              "with an explicit deny (the first stack creation failed on this and was rolled back). The member "
              "permissions are therefore kept as the customer-managed policy semcache-team-policy (view the project, "
@@ -291,7 +305,8 @@ def main():
     prices = cost.get("prices_source", "AWS Price List API")
     R.text(f"The account runs on the AWS free plan with promotional credit. On-demand prices in {region} from the AWS "
            f"Price List API: EC2 worker ${cost.get('vm_hourly_usd', 0):.4f}/h, each gateway instance about $0.091/h, plus "
-           f"the NAT gateway and ALB while the demo is up; S3 costs cents per month. Bedrock is billed per token "
+           f"the NAT gateway and ALB while the demo is up; the EKS control plane costs $0.10/h plus its nodes, so it "
+           f"is deleted after the demo (infra/aws/eks.sh delete); S3 costs cents per month. Bedrock is billed per token "
            f"({llm}: ${cost['cost_per_call_usd'][llm] * 1e3:.4f} per 1,000 calls at the measured {tok['prompt_mean']:.0f} "
            f"input / {tok['completion_mean']:.0f} output tokens per call); the live experiment spent "
            f"${lat['measured_cost_usd']['total_spent']:.4f} on Bedrock. The worker is stopped automatically when idle and "
@@ -323,7 +338,10 @@ def main():
            f"PyTorch {pk.get('torch', '-')} (CPU), faiss-cpu {pk.get('faiss-cpu', '-')}, pandas, boto3 "
            f"{pk.get('boto3', '-')} and FastAPI {pk.get('fastapi', '-')}. Modules: src/semcache (S3 storage, cache with "
            "eviction, embedder, Bedrock client, EC2/ECS metadata), service/ (gateway, demo page, results dashboard), "
-           "jobs/ (pipeline steps), infra/aws/ (CloudFormation template and CloudShell scripts) and a Dockerfile. "
+           "jobs/ (pipeline steps), infra/aws/ (CloudFormation templates and CloudShell scripts), infra/k8s/ (Kubernetes "
+           "manifests) and a Dockerfile. The same Docker image, built on the worker and stored in Amazon ECR, runs on ECS "
+           "Fargate and on Amazon EKS; the job deploy_eks applies the Kubernetes Deployment, NodePort Service, "
+           "HorizontalPodAutoscaler and PodDisruptionBudget with kubectl from the worker. "
            "Deployment: infra/aws/deploy.sh creates the stack and uploads the code archive to S3; each instance's user "
            "data downloads it and runs a bootstrap script; jobs are started on the worker through Systems Manager and "
            "logged to CloudWatch. Code repository: " + repo + ".")
@@ -404,7 +422,7 @@ def main():
         R.text(f"Scalability: {lsum['concurrency']} concurrent clients sent {lsum['requests']:,} requests through the ALB in "
                f"{lsum['load_seconds'] / 60:.0f} minutes ({lsum['throughput_rps']:.0f} requests/s, p50 "
                f"{lsum['latency_ms']['p50']:.0f} ms, {lsum['errors']} errors). The group's average CPU rose to "
-               f"{(lsum.get('max_asg_cpu') or 0):.0f} % against the {pol.get('target', 50)} % target, the Auto Scaling group "
+               f"{(lsum.get('max_asg_cpu') or 0):.0f} % against the {int(float(pol.get('target') or 50))} % target, the Auto Scaling group "
                f"raised its desired capacity after "
                + ("–" if lsum.get("seconds_to_scale_out_decision") is None else
                   f"{lsum['seconds_to_scale_out_decision'] / 60:.1f} minutes")
@@ -412,6 +430,23 @@ def main():
                  f"answered in {', '.join(lsum.get('availability_zones_seen', []))} (Fig. {R.fig_n + 1}).")
         R.figure(figs / "fig10_autoscaling.png", "Load test through the ALB: instances in the Auto Scaling group, "
                                                  "average CPU (CloudWatch, 1 min), throughput and client latency.", wide=True)
+    if hsum:
+        R.text(f"Kubernetes: the same Docker image runs as a Deployment on Amazon EKS (cluster {kube.get('cluster', 'semcache-eks')}, "
+               f"Kubernetes {kube.get('version', '-')}, {k_nodes} × {k_type} nodes in the two private subnets) behind ALB port "
+               f"8081. Under {hsum['clients']} concurrent clients for {hsum['load_seconds'] / 60:.0f} minutes "
+               f"({hsum['ok']:,} requests, {hsum['errors']} errors, {hsum['throughput_rps']:.0f} requests/s) the pods' CPU "
+               f"reached {(hsum.get('max_hpa_cpu_pct') or 0):.0f} % of their request and the HorizontalPodAutoscaler grew the "
+               f"Deployment from {hsum['replicas_start']} to {hsum['replicas_max']} pods"
+               + ("" if hsum.get("seconds_to_scale_out_decision") is None else
+                  f" ({hsum['seconds_to_scale_out_decision'] / 60:.1f} minutes after the load started)")
+               + f"; all {hsum['pods_that_answered']} pods answered requests in both Availability Zones, and after the "
+                 f"load the Deployment returned to {hsum['replicas_end']} pods (Fig. {R.fig_n + 1}). Most requests stayed "
+                 f"on the two original pods because the test clients reuse keep-alive connections and the Kubernetes "
+                 f"Service balances per connection; new connections are spread over all pods, so a real workload with "
+                 f"many short-lived clients would use the added pods fully.")
+        R.figure(figs / "fig11_eks_hpa.png", "Kubernetes autoscaling on Amazon EKS: desired and ready gateway pods "
+                                             "(HorizontalPodAutoscaler), pod CPU from metrics-server, and throughput "
+                                             "through ALB port 8081.", wide=True)
     if not tev.empty:
         caps = tev.iloc[:, 0].astype(str).tolist()
         R.table("Hit Rate by Cache Capacity and Eviction Policy", ["Capacity"] + [x.upper() for x in tev.columns[1:]],
@@ -428,7 +463,7 @@ def main():
            + f"On test data the wrong-answer rate at τ* was {pct(prop.error_rate, 2)} against the {pct(eps, 0)} budget set on "
              "tune data: the calibration transfers well but is an estimate, not a guarantee. The cloud results show that a "
              "cache hit removes almost all of the LLM latency, and that the stateless gateway scales horizontally behind "
-             "the ALB.")
+             "the ALB, both as EC2 instances (Auto Scaling) and as Kubernetes pods (HorizontalPodAutoscaler on EKS).")
 
     # ---- VIII / IX --------------------------------------------------------------------------------
     R.h1("VIII. Limitations and Future Work")
@@ -441,7 +476,8 @@ def main():
            "TLS on the ALB, a shared cache, real user traffic and answer-quality evaluation.")
     R.h1("IX. Conclusion")
     R.text(f"We deployed a semantic-cache gateway for LLM applications on AWS — EC2 for data, training and experiments, "
-           f"an Auto Scaling group across two Availability Zones behind an ALB for serving, S3 for data, Bedrock as the LLM "
+           f"an Auto Scaling group across two Availability Zones behind an ALB for serving, the same Docker image on ECS "
+           f"Fargate and on Kubernetes (Amazon EKS), S3 for data, Bedrock as the LLM "
            f"and CloudFormation for the stack. Combining an embedding model fine-tuned on EC2 with an error-budgeted "
            f"threshold answered {pct(prop.hit_rate)} of held-out requests from the cache with {pct(prop.error_rate, 2)} "
            f"wrong answers, against {pct(gpt.error_rate, 1)} for the GPTCache-style default, reduced LLM cost by "

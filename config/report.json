@@ -7,7 +7,7 @@
   "supervisor": "Dr. Rabab Nabawy",
   "team": [
     {"name": "Eslam Mohamed", "id": "220345", "email": "",
-     "role": "AWS architecture and deployment (CloudFormation, VPC, EC2 Auto Scaling, ALB), monitoring, live demo"},
+     "role": "AWS architecture and deployment (CloudFormation, VPC, EC2 Auto Scaling, ALB, Docker, Kubernetes on EKS), monitoring, live demo"},
     {"name": "Mazen Ibrahim", "id": "222047", "email": "",
      "role": "Dataset preprocessing and S3 storage, baselines and proposed approach, experiments and report"}
   ],

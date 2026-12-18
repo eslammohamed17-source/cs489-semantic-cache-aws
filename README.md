@@ -11,17 +11,19 @@ answered from the cache instead of calling the LLM. The proposed cache combines
    tune data is ≤ ε (2 %),
 
 and is compared with no cache, an exact-match cache and a GPTCache-style cache (τ = 0.70), plus LRU / LFU / FIFO
-eviction, live latency, and an autoscaling load test.
+eviction, live latency, and an autoscaling load test. The gateway is packaged as a **Docker** image (Amazon ECR)
+that runs on ECS Fargate and on **Kubernetes (Amazon EKS)** with a HorizontalPodAutoscaler.
 
 Everything runs on AWS: the team only uses the browser (AWS console + AWS CloudShell). Nothing is processed
 on a laptop.
 
-## Architecture (one CloudFormation stack: `infra/aws/semcache.yaml`)
+## Architecture (CloudFormation stacks `infra/aws/semcache.yaml` and `infra/aws/eks.yaml`)
 
 | Layer | AWS resources |
 |---|---|
 | Network | VPC 10.0.0.0/16; public subnets 10.0.0.0/24, 10.0.2.0/24 and private subnets 10.0.1.0/24, 10.0.3.0/24 in two Availability Zones; Internet gateway; NAT gateway; S3 gateway endpoint |
 | Compute | EC2 worker (m7i-flex.large, private subnet): preprocessing, fine-tuning, embeddings, experiments, load test, Docker build, report. Web Auto Scaling group (c7i-flex.large, 2–4 instances, both AZs, target tracking on CPU) behind an internet-facing Application Load Balancer. The same gateway as a Docker image (ECR) on ECS Fargate (ALB port 8080) |
+| Kubernetes | Amazon EKS cluster `semcache-eks` (stack `semcache-eks`): managed node group (2 × c7i-flex.large) in both private subnets; the Docker image as a Kubernetes Deployment + NodePort Service (ALB port 8081) + HorizontalPodAutoscaler (2–4 pods) + PodDisruptionBudget (`infra/k8s/gateway.yaml`); EKS Pod Identity for AWS access; access entries for the worker and the console role |
 | Storage | S3 bucket `semcache-data-<id>`: `raw/`, `processed/`, `results/<run>/`, `deploy/`; Block Public Access, versioning, SSE-S3, TLS-only policy, lifecycle rules. Encrypted gp3 EBS volumes |
 | LLM | Amazon Bedrock, `amazon.nova-lite-v1:0` (Converse API) |
 | Security | IAM roles only (instance profiles, ECS task role, Lambda role), least-privilege policies, no access keys anywhere; demo API key in Secrets Manager; no SSH (Systems Manager Run Command / Session Manager); IMDSv2 |
@@ -43,22 +45,24 @@ on a laptop.
 | B5 network | 2 public + 2 private subnets, route tables, NAT, S3 endpoint; no SSH anywhere, web port 8000 only from the ALB |
 | B6 scaling | ASG 2–4 across eu-north-1a/1b with a launch template behind the ALB; `load_test` → `fig10_autoscaling.png` and the ASG activity history (2 → 4) |
 | B7 monitoring | CloudWatch dashboard `semcache-dashboard`, log groups `/semcache/*`, 3 alarms → SNS |
-| C1 containers | `Dockerfile` → ECR `semcache-gateway` → ECS Fargate service (ALB :8080), job `build_image` |
+| C1 containers | `Dockerfile` → ECR `semcache-gateway` → ECS Fargate service (ALB :8080) **and Kubernetes on Amazon EKS** (ALB :8081, HPA), jobs `build_image` and `deploy_eks` |
 | C2 Lambda | `semcache-idle-stopper` (own role, EventBridge every 15 min, logs in `/aws/lambda/semcache-idle-stopper`) |
-| C3 CloudFormation | `infra/aws/semcache.yaml`, deployed as stack `semcache` (64 resources) |
+| C3 CloudFormation | `infra/aws/semcache.yaml` (stack `semcache`, 64 resources) and `infra/aws/eks.yaml` (stack `semcache-eks`) |
 
 Console screenshots of all of the above are in the report appendix (`results/<run>/screenshots/`).
 
 ## Repository layout
 
 ```
-infra/aws/semcache.yaml     CloudFormation template (whole stack)
+infra/aws/semcache.yaml     CloudFormation template (main stack)
+infra/aws/eks.yaml          CloudFormation template (Amazon EKS cluster, node group, Pod Identity, ALB :8081)
+infra/k8s/gateway.yaml      Kubernetes manifests (Namespace, ServiceAccount, Deployment, Service, HPA, PDB)
 infra/aws/*.sh              CloudShell scripts: deploy, push-code, run-experiments, status, worker, teardown
 infra/aws/bootstrap.sh      first-boot setup of an instance (called by the user data)
 src/semcache/               library: S3 storage, cache (FAISS, LRU/LFU/FIFO), embedder, Bedrock client, EC2/ECS metadata
 service/                    FastAPI gateway + demo page + results dashboard (reads S3)
 jobs/                       pipeline jobs (run on the EC2 worker by jobs/run_all.sh)
-Dockerfile                  gateway image for ECR / ECS Fargate
+Dockerfile                  gateway image for ECR → ECS Fargate and Amazon EKS
 config/prices.json          Bedrock and EC2 prices (AWS Price List API)
 ```
 
@@ -91,6 +95,8 @@ bash infra/aws/run-experiments.sh <run-id> "exp_eviction"          # Experiment 
 bash infra/aws/run-experiments.sh <run-id> "exp_latency"           # Experiment 3 (live, through the ALB)
 bash infra/aws/run-experiments.sh <run-id> "load_test"             # autoscaling test
 bash infra/aws/run-experiments.sh <run-id> "build_image"           # Docker → ECR → ECS Fargate
+bash infra/aws/eks.sh deploy                                       # Amazon EKS cluster + node group (once, ~15 min)
+bash infra/aws/run-experiments.sh <run-id> "deploy_eks"            # kubectl apply on EKS + HPA load test
 bash infra/aws/run-experiments.sh <run-id> "collect_evidence make_architecture make_drawio make_figures build_report build_slides"
 ```
 
@@ -112,6 +118,7 @@ Every job writes `env_<job>.json` with the EC2 (or ECS) identity read from the i
 * Demo page and API: `http://<AlbUrl>/` (stack output `AlbUrl`); API key: `bash infra/aws/worker.sh apikey`
 * Results dashboard: `http://<AlbUrl>/results`
 * Fargate copy of the gateway: `http://<AlbUrl>:8080/`
+* Kubernetes (EKS) copy of the gateway: `http://<AlbUrl>:8081/` (`/healthz` shows the pod and node); `bash infra/aws/eks.sh status`
 * CloudWatch dashboard: stack output `DashboardUrl`
 
 ## Cost control
@@ -119,5 +126,6 @@ Every job writes `env_<job>.json` with the EC2 (or ECS) identity read from the i
 ```bash
 bash infra/aws/worker.sh stop        # the idle-stopper Lambda also does this after 45 idle minutes
 bash infra/aws/worker.sh web-off     # web group and Fargate to 0 (web-on to restore)
+bash infra/aws/eks.sh delete         # EKS control plane ($0.10/h) and nodes
 bash infra/aws/teardown.sh --yes-delete-everything
 ```

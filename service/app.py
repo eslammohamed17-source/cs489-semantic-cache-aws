@@ -205,9 +205,12 @@ def log_path() -> Path:
 
 def host_fields() -> dict:
     h = S.host
-    return {"provider": h.get("provider"), "instance_id": h.get("instance_id") or h.get("task_id"),
-            "instance_type": h.get("instance_type"), "availability_zone": h.get("availability_zone"),
-            "region": h.get("region"), "served_by": envinfo.served_by()}
+    out = {"provider": h.get("provider"), "instance_id": h.get("instance_id") or h.get("task_id") or h.get("pod"),
+           "instance_type": h.get("instance_type"), "availability_zone": h.get("availability_zone"),
+           "region": h.get("region"), "served_by": envinfo.served_by()}
+    if h.get("pod"):  # Amazon EKS
+        out["kubernetes"] = {k: h.get(k) for k in ("cluster", "namespace", "pod", "node", "node_instance_id")}
+    return out
 
 
 @app.get("/")

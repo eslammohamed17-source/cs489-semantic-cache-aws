@@ -26,7 +26,7 @@ def main():
     ds, ft, sel, lat, cost = (j("data_stats.json"), j("finetune_stats.json"), j("selected_thresholds.json"),
                               j("latency_summary.json"), j("cost_model.json"))
     aws = j("env_finetune.json")["aws"]
-    for name in ["load_test_summary.json", "aws_evidence.json"]:
+    for name in ["load_test_summary.json", "aws_evidence.json", "eks_hpa_summary.json"]:
         if not (run / name).exists():
             try:
                 datasets.fetch_result_json(name)
@@ -34,6 +34,9 @@ def main():
                 print(f"[slides] missing {name}: {e}")
     lsum = j("load_test_summary.json") if (run / "load_test_summary.json").exists() else {}
     evd = j("aws_evidence.json") if (run / "aws_evidence.json").exists() else {}
+    hsum = j("eks_hpa_summary.json") if (run / "eks_hpa_summary.json").exists() else {}
+    kube = evd.get("kubernetes") or {}
+    kng = (kube.get("nodegroups") or [{}])[0]
     try:
         cpu_target = float(evd["scaling"]["policies"][0]["target"])
     except Exception:
@@ -76,6 +79,13 @@ def main():
         "load": {"instances_start": lsum.get("instances_start", 2), "max_in_service": lsum.get("max_in_service", 2),
                  "azs": lsum.get("availability_zones_seen", []) or ["2 AZs"],
                  "throughput_rps": lsum.get("throughput_rps", 0.0), "p50": lsum.get("latency_ms", {}).get("p50", 0.0)},
+        "eks": ({"cluster": kube.get("cluster", "semcache-eks"), "version": kube.get("version", ""),
+                 "nodes": (kng.get("scaling") or {}).get("desiredSize", 2),
+                 "node_type": (kng.get("instance_types") or ["c7i-flex.large"])[0],
+                 "pods_start": hsum.get("replicas_start"), "pods_max": hsum.get("replicas_max"),
+                 "pods_end": hsum.get("replicas_end"), "rps": hsum.get("throughput_rps"),
+                 "errors": hsum.get("errors"), "requests": hsum.get("ok")}
+                if hsum and (run / "figures" / "fig11_eks_hpa.png").exists() else None),
         "live_pairs": lat.get("pairs", 150),
         "llm": llm, "eps": eps, "tau": {k: v[f"eps_{eps}"] for k, v in sel["thresholds"].items()},
         "labels": config.MODEL_LABELS, "data": ds, "finetune": ft,

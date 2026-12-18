@@ -31,8 +31,9 @@ Everything in the demo runs on AWS (region eu-north-1, Stockholm). The laptop on
 | 8 | Eslam | CloudWatch → Dashboards → **semcache-dashboard** | Requests, cache hits vs Bedrock calls, latency, money saved, Auto Scaling instances/CPU, alarms, latest requests from the logs. |
 | 9 | Mazen | EC2 → Auto Scaling groups → **semcache-web-asg** → Activity; results page figure 10 | The load test pushed CPU above the 50 % target; the group added instances in both AZs. |
 | 10 | Mazen | ECS → cluster **semcache-cluster**; Lambda → **semcache-idle-stopper** → Monitor/logs | Same gateway as a Docker image from ECR on Fargate (`http://<AlbUrl>:8080/`); the Lambda stops the idle worker. |
+| 11 | Mazen | EKS → cluster **semcache-eks** → Resources → Workloads / Pods; open `http://<AlbUrl>:8081/healthz`; terminal: `bash infra/aws/eks.sh status` | Docker + Kubernetes: the same Docker image from ECR runs as a Kubernetes Deployment on Amazon EKS (2 nodes in both private subnets); `/healthz` shows provider *Amazon EKS*, the pod and the node; the HorizontalPodAutoscaler added pods under load (report Fig. 11). |
 
-After the demo: `bash infra/aws/worker.sh web-off` and `bash infra/aws/worker.sh stop`.
+After the demo: `bash infra/aws/worker.sh web-off`, `bash infra/aws/worker.sh stop` and `bash infra/aws/eks.sh delete` (the EKS control plane costs $0.10/h).
 
 ## Questions you may be asked
 
@@ -42,4 +43,5 @@ After the demo: `bash infra/aws/worker.sh web-off` and `bash infra/aws/worker.sh
 - **Why private subnets?** Nothing except the ALB and the NAT gateway is reachable from the Internet; instances only make outbound calls via NAT; S3 traffic stays inside AWS via the gateway endpoint.
 - **How do you know a cache hit is correct?** QQP duplicate labels joined into clusters; a hit is correct when the cached question is in the same cluster.
 - **Why not threshold 0.70?** It returns many wrong answers (report Table "baselines vs proposed"); τ* is the lowest threshold with ≤ 2 % wrong answers on separate tune data.
+- **Do you use Docker and Kubernetes?** Yes. One Dockerfile builds the gateway image on the EC2 worker; it is pushed to Amazon ECR and runs on ECS Fargate (port 8080) and on Kubernetes — an Amazon EKS cluster with a managed node group, a Deployment, a NodePort Service, a HorizontalPodAutoscaler (2–4 pods) and Pod Identity instead of keys (port 8081). Manifests: `infra/k8s/gateway.yaml`; cluster: `infra/aws/eks.yaml`.
 - **Each instance has its own cache — is that a problem?** The ALB uses sticky sessions; a shared cache (ElastiCache) is listed as future work.

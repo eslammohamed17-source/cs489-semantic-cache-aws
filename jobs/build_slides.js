@@ -156,9 +156,23 @@ bullets(s, [
   `Auto Scaling group ${D.load.instances_start} → ${D.load.max_in_service} instances across ${D.load.azs.join(" and ")} (target CPU ${D.cpu_target}%).`,
   `${D.load.throughput_rps.toFixed(0)} requests/s through the ALB, p50 ${D.load.p50.toFixed(0)} ms.`,
   "CloudWatch: dashboard, logs of every request, 3 alarms; Lambda stops the idle worker.",
-  "Same gateway also runs as a Docker image from ECR on ECS Fargate.",
+  "Same gateway also runs as a Docker image (ECR) on ECS Fargate and on Kubernetes (Amazon EKS).",
 ], 8.75, 1.5, 4.0, 5.3, 15, "scaling-bullets");
 s.addNotes("Load test: concurrent clients without cookies send cache-hit requests through the ALB; CPU rises above the target-tracking target and the group launches new instances in both Availability Zones. Show the CloudWatch dashboard during the demo.");
+
+// ---- 4c Docker + Kubernetes -----------------------------------------------------------------------
+if (D.eks) {
+  const K = D.eks;
+  s = content("Cloud implementation", "Docker image on Kubernetes: Amazon EKS");
+  s.addImage({ path: path.join(D.figures, "fig11_eks_hpa.png"), x: 0.6, y: 1.5, w: 12.1, h: 3.45,
+    sizing: { type: "contain", w: 12.1, h: 3.45 }, altText: "Kubernetes HorizontalPodAutoscaler on Amazon EKS", objectName: "eks-hpa" });
+  bullets(s, [
+    `One Dockerfile → image built on EC2 → Amazon ECR → runs on ECS Fargate (ALB :8080) and on EKS (ALB :8081).`,
+    `EKS cluster ${K.cluster} (Kubernetes ${K.version}): managed node group ${K.nodes} × ${K.node_type} in both private subnets; Deployment, NodePort Service, PodDisruptionBudget; Pod Identity instead of keys.`,
+    `HorizontalPodAutoscaler under load: ${K.pods_start} → ${K.pods_max} pods, ${Number(K.requests).toLocaleString("en-US")} requests, ${K.errors} errors, back to ${K.pods_end} pods afterwards.`,
+  ], 0.6, 5.1, 12.1, 1.9, 15, "eks-bullets");
+  s.addNotes("Kubernetes part: the same Docker image as Fargate runs as a Kubernetes Deployment on Amazon EKS. The batch worker deploys it with kubectl (jobs/deploy_eks.sh, manifests in infra/k8s/gateway.yaml). The ALB sends port 8081 to the NodePort service on the EKS nodes. The HorizontalPodAutoscaler (metrics-server) added pods when CPU passed 60% of the request. Show: EKS console → cluster semcache-eks → Resources → Pods, and http://<ALB>:8081/healthz returning provider Amazon EKS with the pod and node.");
+}
 
 // ---- 5 dataset --------------------------------------------------------------------------------
 s = content("Cloud implementation", "Dataset prepared on EC2, stored in Amazon S3");
@@ -289,7 +303,7 @@ s.addText("A fine-tuned, error-budgeted semantic cache", { placeholder: "title" 
 s.addText([
   { text: `${pct(P.hit)} of requests served from the cache with ${pct(P.err, 2)} wrong answers (GPTCache-style: ${pct(G.hit)} / ${pct(G.err, 2)})`, options: { bullet: true, breakLine: true } },
   { text: `${pct(P.red)} lower LLM cost; cache hits ${(L.no_cache_llm.p50 / Math.max(L.semantic_hit.p50, 1)).toFixed(0)}× faster than an LLM call`, options: { bullet: true, breakLine: true } },
-  { text: "Data, training, experiments and serving all executed on AWS (EC2, S3, Bedrock, ALB, Auto Scaling, Fargate)", options: { bullet: true, breakLine: true } },
+  { text: "Data, training, experiments and serving all executed on AWS (EC2, S3, Bedrock, ALB, Auto Scaling, Docker on Fargate and Kubernetes on EKS)", options: { bullet: true, breakLine: true } },
   { text: "Questions?", options: { bold: true } },
 ], { placeholder: "body" });
 

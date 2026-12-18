@@ -9,7 +9,7 @@ set -euo pipefail
 set -a; source /etc/semcache.env; set +a
 export MALLOC_ARENA_MAX=2   # fewer glibc arenas: less memory fragmentation with PyTorch threads on 8 GiB
 export RUN_ID="${1:-run-$(date -u +%Y%m%d-%H%M%S)}"
-JOBS="${JOBS:-prepare_data finetune embed exp_threshold select_service_model exp_eviction exp_latency load_test build_image collect_evidence make_architecture make_drawio make_figures build_report build_slides}"
+JOBS="${JOBS:-prepare_data finetune embed exp_threshold select_service_model exp_eviction exp_latency load_test build_image deploy_eks collect_evidence make_architecture make_drawio make_figures build_report build_slides}"
 cd /opt/semcache
 PY=.venv/bin/python
 AWS=/snap/bin/aws
