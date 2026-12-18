@@ -33,7 +33,7 @@ GROUP = ("points=[[0,0],[0.25,0],[0.5,0],[0.75,0],[1,0],[1,0.25],[1,0.5],[1,0.75
          "fontSize=12;fontStyle=1;container=0;pointerEvents=0;collapsible=0;recursiveResize=0;")
 
 
-def group(label, x, y, w, h, kind):
+def group(label, x, y, w, h, kind, extra=""):
     styles = {
         "cloud": "shape=mxgraph.aws4.group;grIcon=mxgraph.aws4.group_aws_cloud_alt;strokeColor=#232F3E;fillColor=none;"
                  "verticalAlign=top;align=left;spacingLeft=30;fontColor=#232F3E;dashed=0;",
@@ -48,15 +48,15 @@ def group(label, x, y, w, h, kind):
         "private": "shape=mxgraph.aws4.group;grIcon=mxgraph.aws4.group_security_group;grStroke=0;strokeColor=#00A4A6;"
                    "fillColor=#E6F6F7;verticalAlign=top;align=left;spacingLeft=30;fontColor=#147EBA;dashed=0;",
         "sg": "fillColor=none;strokeColor=#DD3522;verticalAlign=top;fontStyle=0;fontColor=#DD3522;whiteSpace=wrap;"
-              "html=1;align=center;fontSize=11;",
+              "html=1;align=left;spacingLeft=6;fontSize=11;",
         "asg": "shape=mxgraph.aws4.groupCenter;grIcon=mxgraph.aws4.group_auto_scaling_group;grStroke=1;"
                "strokeColor=#D86613;fillColor=none;verticalAlign=top;align=center;fontColor=#D86613;dashed=1;"
-               "spacingTop=25;",
+               "spacingTop=25;labelBackgroundColor=#E6F6F7;",
         "box": "rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#545B64;fontColor=#232F3E;fontSize=11;",
     }
     cid = _id()
     CELLS.append(f'<mxCell id="{cid}" value="{esc(label)}" style="{GROUP if kind not in ("az", "sg", "box") else ""}'
-                 f'{styles[kind]}" vertex="1" parent="1"><mxGeometry x="{x}" y="{y}" width="{w}" height="{h}" '
+                 f'{styles[kind]}{extra}" vertex="1" parent="1"><mxGeometry x="{x}" y="{y}" width="{w}" height="{h}" '
                  f'as="geometry"/></mxCell>')
     return cid
 
@@ -80,10 +80,13 @@ def service(label, x, y, res_icon, cat, size=56):
     return cid
 
 
-def resource(label, x, y, shape, cat, size=48):
+def resource(label, x, y, shape, cat, size=48, right=False, left=False, bg=False):
     """Resource icon (e.g. an EC2 instance, NAT gateway, ALB) without the square background."""
     cid = _id()
-    CELLS.append(f'<mxCell id="{cid}" value="{esc(label)}" style="{RES}fillColor={COLORS[cat]};'
+    pos = ("labelPosition=right;verticalLabelPosition=middle;align=left;verticalAlign=middle;spacingLeft=4;"
+           if right else "labelPosition=left;verticalLabelPosition=middle;align=right;verticalAlign=middle;spacingRight=4;" if left else "")
+    pos += "labelBackgroundColor=#ffffff;" if bg else ""
+    CELLS.append(f'<mxCell id="{cid}" value="{esc(label)}" style="{RES}{pos}fillColor={COLORS[cat]};'
                  f'shape=mxgraph.aws4.{shape};" vertex="1" parent="1">'
                  f'<mxGeometry x="{x}" y="{y}" width="{size}" height="{size}" as="geometry"/></mxCell>')
     return cid
@@ -97,18 +100,25 @@ def text(label, x, y, w, h, size=11, color="#232F3E", bold=False, align="left"):
     return cid
 
 
-def edge(src, dst, label="", color="#232F3E", dashed=False, both=False, ex=None, ey=None, nx=None, ny=None):
+def edge(src, dst, label="", color="#232F3E", dashed=False, both=False, ex=None, ey=None, nx=None, ny=None,
+         via=(), lx=None):
+    """Arrow from src to dst; ex/ey and nx/ny pin the exit/entry point, `via` lists explicit waypoints,
+    lx (-1..1) moves the label along the arrow (0 = middle)."""
     cid = _id()
     pts = ""
     if ex is not None:
         pts += f"exitX={ex};exitY={ey};exitDx=0;exitDy=0;"
     if nx is not None:
         pts += f"entryX={nx};entryY={ny};entryDx=0;entryDy=0;"
-    st = (f"edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeWidth=2;strokeColor={color};fontSize=11;"
+    st = (f"edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeWidth=2;strokeColor={color};fontSize=12;"
           f"fontStyle=1;labelBackgroundColor=#ffffff;endArrow=block;endFill=1;{'startArrow=block;startFill=1;' if both else ''}"
           f"{'dashed=1;' if dashed else ''}{pts}")
+    way = "".join(f'<mxPoint x="{x}" y="{y}"/>' for x, y in via)
+    gx = f' x="{lx}"' if lx is not None else ""
+    geo = (f'<mxGeometry{gx} relative="1" as="geometry"><Array as="points">{way}</Array></mxGeometry>' if via
+           else f'<mxGeometry{gx} relative="1" as="geometry"/>')
     CELLS.append(f'<mxCell id="{cid}" value="{esc(label)}" style="{st}" edge="1" parent="1" source="{src}" '
-                 f'target="{dst}"><mxGeometry relative="1" as="geometry"/></mxCell>')
+                 f'target="{dst}">{geo}</mxCell>')
     return cid
 
 
@@ -135,7 +145,7 @@ def build(ev: dict) -> str:
 
     # outside AWS
     users = resource("Users / team<br>(web browser)", 40, 300, "users", "general", 56)
-    hf = group("Public dataset<br>Quora Question Pairs<br>(Hugging Face)", 20, 600, 120, 70, "box")
+    hf = group("Public dataset<br>Quora Question Pairs<br>(Hugging Face)", 20, 860, 120, 70, "box")
     # containers
     group("AWS Cloud", 170, 20, 1500, 1010, "cloud")
     group(f"Region {region} (Europe – Stockholm)", 190, 60, 1460, 950, "region")
@@ -147,65 +157,72 @@ def build(ev: dict) -> str:
     group(f"Private subnet {va}", 260, 410, 380, 530, "private")
     group(f"Private subnet {vb}", 700, 410, 380, 530, "private")
     # gateways / load balancer
-    igw = resource("Internet gateway", 646, 86, "internet_gateway", "network", 48)
+    igw = resource("Internet gateway", 646, 86, "internet_gateway", "network", 48, right=True)
     nat = resource("NAT gateway", 330, 250, "nat_gateway", "network", 52)
-    group("Security group: ALB<br>(TCP 80 / 8080 in)", 545, 225, 250, 140, "sg")
-    alb = resource("Application Load Balancer<br>(both public subnets)", 646, 255, "application_load_balancer",
-                   "network", 52)
+    group("Security group: ALB<br>(TCP 80 / 8080 in)", 505, 222, 315, 146, "sg", "verticalAlign=bottom;spacingBottom=4;")
+    alb = resource("Application Load<br>Balancer (both<br>public subnets)", 646, 255, "application_load_balancer",
+                   "network", 52, left=True)
     # Auto Scaling group with one gateway instance per AZ
-    group(f"Auto Scaling group (min {asg.get('min', 2)} / max {asg.get('max', 4)}, target CPU "
-          f"{int(pol.get('target') or 50)} %)", 280, 450, 780, 200, "asg")
+    group(f"Auto Scaling group<br>min {asg.get('min', 2)} / max {asg.get('max', 4)} · target CPU "
+          f"{int(pol.get('target') or 50)} %", 280, 450, 780, 200, "asg")
     group("Security group: web<br>(8000 from ALB only)", 320, 495, 230, 140, "sg")
     group("Security group: web<br>(8000 from ALB only)", 790, 495, 230, 140, "sg")
-    web_a = resource(f"EC2 {web_t}<br>gateway (FastAPI + FAISS)", 410, 535, "instance2", "compute", 48)
-    web_b = resource(f"EC2 {web_t}<br>gateway (FastAPI + FAISS)", 880, 535, "instance2", "compute", 48)
+    web_a = resource(f"EC2 {web_t}<br>gateway (FastAPI + FAISS)", 470, 545, "instance2", "compute", 48)
+    web_b = resource(f"EC2 {web_t}<br>gateway (FastAPI + FAISS)", 940, 545, "instance2", "compute", 48)
     # worker and Fargate
     group("Security group: worker<br>(no inbound rules)", 290, 690, 320, 230, "sg")
-    wk = resource(f"EC2 worker {wt}<br>Ubuntu 24.04 · 60 GB gp3 (encrypted)<br>prepare · fine-tune · embed ·<br>"
-                  f"experiments · load test · report", 425, 740, "instance2", "compute", 52)
+    wk = resource(f"<b>EC2 worker {wt}</b><br>Ubuntu 24.04 AMI · key pair (no SSH)<br>prepare · fine-tune · embed<br>"
+                  f"experiments · load test · report", 330, 745, "instance2", "compute", 52, right=True)
+    resource(f"Amazon EBS gp3<br>{(worker.get('volumes') or [{}])[0].get('size_gb', 60)} GB, encrypted", 440, 860,
+             "volume", "storage", 34, right=True)
     group("Security group: task<br>(8000 from ALB only)", 730, 690, 320, 230, "sg")
-    fg = service("ECS Fargate task<br>gateway container", 862, 745, "fargate", "compute", 56)
-    # gateway endpoint for S3 on the VPC edge
-    gwe = resource("S3 gateway<br>endpoint", 1096, 300, "endpoints", "network", 48)
+    fg = service("ECS Fargate task<br>gateway container<br>(image from ECR)", 862, 752, "fargate", "compute", 56)
+    # gateway endpoint for S3 on the VPC edge (bottom right)
+    gwe = resource("S3 gateway<br>endpoint", 1096, 906, "endpoints", "network", 48, bg=True)
 
     # regional services, outside the VPC
-    xs, ys = [1190, 1340, 1490], [130, 310, 490, 670, 850]
+    xs, ys = [1230, 1370, 1510], [130, 300, 470, 640, 810]
     s3i = service(f"Amazon S3<br>{s3.get('bucket', 'semcache-data')}<br>raw / processed / results", xs[0], ys[0], "s3", "storage")
-    br = service(f"Amazon Bedrock<br>{config.BEDROCK_MODEL_ID}", xs[1], ys[0], "bedrock", "ai")
-    cw = service("Amazon CloudWatch<br>logs · metrics ·<br>dashboard · alarms", xs[2], ys[0], "cloudwatch_2", "mgmt")
-    ecr = service("Amazon ECR<br>gateway image", xs[0], ys[1], "ecr", "compute")
-    ecs = service("Amazon ECS<br>cluster + service", xs[1], ys[1], "ecs", "compute")
-    sns = service("Amazon SNS<br>alarm topic", xs[2], ys[1], "sns", "integration")
-    eb = service("Amazon EventBridge<br>every 15 min", xs[0], ys[2], "eventbridge", "integration")
-    lam = service("AWS Lambda<br>idle-stopper", xs[1], ys[2], "lambda", "compute")
-    sm = service("AWS Secrets Manager<br>demo API key", xs[2], ys[2], "secrets_manager", "security")
-    iam = service("AWS IAM<br>roles per instance /<br>task / Lambda", xs[0], ys[3], "identity_and_access_management", "security")
-    ssm = service("AWS Systems Manager<br>Run Command<br>(no SSH)", xs[1], ys[3], "systems_manager", "mgmt")
+    cw = service("Amazon CloudWatch<br>logs · metrics ·<br>dashboard · alarms", xs[1], ys[0], "cloudwatch_2", "mgmt")
+    sns = service("Amazon SNS<br>alarm topic", xs[2], ys[0], "sns", "integration")
+    br = service(f"Amazon Bedrock<br>{config.BEDROCK_MODEL_ID}", xs[0], ys[1], "bedrock", "ai")
+    service("Amazon ECR<br>gateway image<br>(pushed by the worker)", xs[1], ys[1], "ecr", "compute")
+    service("Amazon ECS<br>cluster + service", xs[2], ys[1], "ecs", "compute")
+    service("AWS IAM<br>roles per instance /<br>task / Lambda", xs[0], ys[2], "identity_and_access_management", "security")
+    service("AWS Secrets Manager<br>demo API key", xs[1], ys[2], "secrets_manager", "security")
+    service("AWS Systems Manager<br>Run Command<br>(no SSH)", xs[2], ys[2], "systems_manager", "mgmt")
+    lam = service("AWS Lambda<br>idle-stopper", xs[0], ys[3], "lambda", "compute")
+    eb = service("Amazon EventBridge<br>every 15 min", xs[1], ys[3], "eventbridge", "integration")
     cfn = service("AWS CloudFormation<br>stack semcache", xs[2], ys[3], "cloudformation", "mgmt")
-    cs = service("AWS CloudShell<br>deploy + control", xs[1], ys[4], "cloudshell", "general")
+    cs = service("AWS CloudShell<br>deploy + control", xs[2], ys[4], "cloudshell", "general")
 
-    # data flow
-    edge(users, igw, "1", "#8C4FFF")
-    edge(igw, alb, "", "#8C4FFF")
-    edge(alb, web_a, "2", "#8C4FFF")
-    edge(alb, web_b, "", "#8C4FFF")
-    edge(alb, fg, ":8080", "#8C4FFF", dashed=True)
-    edge(web_b, br, "3  cache miss", "#01A88D", ex=1, ey=0.3, nx=0, ny=0.5)
-    edge(wk, s3i, "4", "#7AA116", both=True)
-    edge(wk, nat, "5  dataset / packages", "#545B64", dashed=True)
-    edge(nat, igw, "", "#545B64", dashed=True)
-    edge(hf, igw, "", "#545B64", dashed=True)
-    edge(wk, ecr, "6  docker push", "#ED7100", dashed=True)
-    edge(ecr, fg, "pull", "#ED7100", dashed=True)
-    edge(eb, lam, "", "#E7157B")
-    edge(lam, wk, "7  stop when idle", "#E7157B", dashed=True)
-    edge(cw, sns, "alarm", "#E7157B")
-    edge(cs, cfn, "8", "#E7157B")
-    text("1 users → Internet gateway → ALB (HTTP)   2 ALB → gateway instances in both AZs (sticky sessions); "
-         ":8080 → Fargate   3 cache miss → Amazon Bedrock (via NAT)   4 worker ↔ S3 through the gateway endpoint   "
-         "5 outbound only through the NAT gateway   6 image build → ECR → Fargate   7 EventBridge → Lambda stops the "
-         "idle worker   8 CloudShell → CloudFormation creates every resource. All instances and tasks send logs and "
-         "metrics to CloudWatch and use IAM roles (no keys).", 220, 1035, 1450, 50, 11, "#232F3E")
+    # data flow (explicit waypoints keep every arrow clear of labels)
+    edge(users, igw, "1", "#8C4FFF", ex=0.5, ey=0, nx=0.75, ny=0, via=[(68, 48), (682, 48)])
+    edge(hf, igw, "", "#545B64", dashed=True, ex=1, ey=0.5, nx=0.25, ny=0, via=[(158, 895), (158, 92), (658, 92)])
+    edge(igw, alb, "", "#8C4FFF", ex=0.5, ey=1, nx=0.5, ny=0)
+    edge(alb, web_a, "2", "#8C4FFF", ex=0.5, ey=1, nx=0.5, ny=0, via=[(672, 395), (494, 395)])
+    edge(alb, web_b, "", "#8C4FFF", ex=0.5, ey=1, nx=0.5, ny=0, via=[(672, 395), (964, 395)])
+    edge(alb, fg, ":8080", "#8C4FFF", dashed=True, ex=1, ey=0.5, nx=1, ny=0.5, via=[(1070, 281), (1070, 780)],
+         lx=-0.62)
+    edge(web_b, br, "3", "#01A88D", ex=1, ey=0.5, nx=0, ny=0.5, via=[(1105, 569), (1105, 328)])
+    edge(wk, gwe, "4", "#7AA116", both=True, ex=0.5, ey=1, nx=0, ny=0.5, via=[(356, 930)])
+    edge(gwe, s3i, "", "#7AA116", both=True, ex=1, ey=0.5, nx=0, ny=0.5, via=[(1180, 930), (1180, 158)])
+    edge(wk, nat, "5", "#545B64", dashed=True, ex=0, ey=0.5, nx=0, ny=0.5,
+         via=[(250, 771), (250, 276)])
+    edge(nat, igw, "", "#545B64", dashed=True, ex=1, ey=0.5, nx=0, ny=0.5, via=[(480, 276), (480, 182), (620, 182), (620, 110)])
+    edge(eb, lam, "", "#E7157B", ex=0, ey=0.5, nx=1, ny=0.5)
+    edge(lam, wk, "6", "#E7157B", dashed=True, ex=0, ey=0.5, nx=0.5, ny=0,
+         via=[(1160, 668), (1160, 728), (356, 728)], lx=0.3)
+    edge(cw, sns, "alarm", "#E7157B", ex=1, ey=0.5, nx=0, ny=0.5)
+    edge(cs, cfn, "7", "#E7157B", ex=1, ey=0.5, nx=1, ny=0.5, via=[(1600, 838), (1600, 668)])
+    text("1 users → Internet gateway → Application Load Balancer (HTTP)   2 ALB → gateway instances of the Auto Scaling "
+         "group in both AZs (sticky sessions); :8080 → the same gateway on ECS Fargate   3 cache miss → Amazon Bedrock "
+         "(outbound via the NAT gateway)   4 worker ↔ S3 through the S3 gateway endpoint   5 worker downloads the "
+         "dataset and packages through the NAT gateway   6 EventBridge → Lambda stops the idle worker   "
+         "7 CloudShell → CloudFormation creates every resource. The worker builds the Docker image and pushes it to ECR; "
+         "Fargate pulls it. All instances and tasks send logs and metrics to CloudWatch (alarms → SNS), use IAM roles "
+         "(no keys), read the API key from Secrets Manager and are managed through Systems Manager (no SSH).",
+         220, 1040, 1450, 60, 12, "#232F3E")
 
     body = "".join(CELLS)
     return ('<mxfile host="semcache" type="device"><diagram name="AWS architecture" id="aws-arch">'

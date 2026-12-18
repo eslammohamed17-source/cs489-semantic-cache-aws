@@ -22,6 +22,13 @@ INPUTS = ["data_stats.json", "finetune_stats.json", "embed_stats.json", "selecte
           "screenshots.json", "image_build.json", "ecr_image.json"]
 
 
+def sg_label(name: str) -> str:
+    """semcache-AlbSecurityGroup-tDjy6JVKhmvR (CloudFormation physical name) -> semcache-alb-sg (its Name tag)."""
+    import re
+    m = re.match(r"semcache-(\w+?)SecurityGroup-\w+$", name)
+    return f"semcache-{m.group(1).lower()}-sg" if m else name
+
+
 def pct(x, d=1):
     return "–" if x is None or pd.isna(x) else f"{x * 100:.{d}f}%"
 
@@ -30,7 +37,7 @@ def main():
     envinfo.write_run_info("build_report")
     run = config.run_results_dir()
     for name in INPUTS:
-        if not (run / name).exists():
+        if not (run / name).exists() or name == "screenshots.json":  # screenshots are added after the run
             try:
                 datasets.fetch_result_json(name) if name.endswith(".json") else datasets.fetch_result_csv(name)
             except Exception as e:
@@ -224,7 +231,7 @@ def main():
          f"{worker.get('type', 'm7i-flex.large')} (2 vCPU, 8 GiB), Ubuntu 24.04, {wvol.get('size_gb', 60)} GB gp3, private subnet"],
         ["EC2 Auto Scaling", "Gateway (cache) serving",
          f"{lt.get('instance_type', 'c7i-flex.large')} (2 vCPU, 4 GiB), min {asg.get('min', 2)} / max {asg.get('max', 4)}, "
-         f"target CPU {pol.get('target', 50)} %"],
+         f"target CPU {int(float(pol.get('target') or 50))} %"],
         ["Elastic Load Balancing (ALB)", "Public entry point", "internet-facing, 2 AZs, :80 → EC2, :8080 → Fargate, sticky"],
         ["Amazon S3", "Raw / processed data, results", f"{s3.get('bucket', '-')}, {region}, Standard (+IA rule), versioned"],
         ["Amazon Bedrock", "LLM behind the cache", f"{llm}, on-demand, Converse API"],
@@ -234,7 +241,22 @@ def main():
         ["AWS IAM, Secrets Manager", "Roles, API key", "instance profiles, task and Lambda roles; generated key"],
         ["AWS Systems Manager", "Remote control without SSH", "Run Command, Session Manager"],
         ["AWS CloudFormation", "Infrastructure as code", "one stack, all resources"],
-    ], [1250, 1300, 2490], font=7)
+    ], [1420, 1200, 2420], font=7)
+    rss = ft.get("peak_rss_gb") or ft.get("max_rss_gb")
+    R.text(f"Instance types. The worker is a {worker.get('type', 'm7i-flex.large')} (2 vCPU, 8 GiB, "
+           f"${cost.get('vm_hourly_usd', 0.10175):.4f}/h): fine-tuning and embedding are CPU-bound batch jobs that run "
+           "once, and PyTorch uses the AVX-512/AMX units of its Intel Xeon (Sapphire Rapids) processor. Memory decided the "
+           "size: with the model's default maximum sequence length (256 tokens) the fine-tuning process grew past "
+           "7.5 GB and was killed by the kernel, so it runs with 64 tokens (Quora questions average about 11 words)"
+           + (f" at a peak of {rss:.1f} GB" if rss else " and about 2.8 GB of memory") + ", which fits the 8 GiB with "
+           "headroom. A burstable t3 "
+           "instance would run out of CPU credits during a "
+           f"{ft.get('train_seconds', 6343) / 3600:.1f}-hour training job, and a GPU instance is not available on "
+           "the free plan and would cost several times more for a one-off job of this size. The gateways are "
+           f"{lt.get('instance_type', 'c7i-flex.large')} (2 vCPU, 4 GiB, about $0.091/h): serving a request means "
+           "embedding one short prompt and searching a FAISS index of a few tens of MB, which is CPU work with little "
+           "memory, so the compute-optimised family gives the lowest price per vCPU, and capacity is added horizontally "
+           "by the Auto Scaling group rather than with a larger instance.")
     R.h2("C. Security and Access Configuration")
     roles = [k for k in iam if k != "team_group"]
     R.text("Identities: every compute component has its own IAM role (" + ", ".join(roles or ["worker, web, task, Lambda"])
@@ -243,16 +265,22 @@ def main():
              "gateway may read only the deploy/, results/ and model prefixes of S3, write only its own request logs, "
              "invoke only the one Bedrock model and publish metrics in its own namespace; the worker may write the data "
              "lake and update one ECS service; the Lambda may stop only instances tagged Project=semcache and "
-             "Role=worker. Team members sign in with their own identities; this AWS free-plan account denies creating "
-             "IAM users and groups, so members are invited with the console's team feature, and their intended scope "
-             "is kept as the managed policy semcache-team-policy.")
+             "Role=worker. Per-member access: the template originally created a group semcache-team for one IAM user "
+             "per member, but this account type (an AWS free-plan project) denies iam:CreateGroup and iam:CreateUser "
+             "with an explicit deny (the first stack creation failed on this and was rolled back). The member "
+             "permissions are therefore kept as the customer-managed policy semcache-team-policy (view the project, "
+             "read the data lake, start/stop/connect only to instances tagged Project=semcache, change own password), "
+             "ready to attach to per-member IAM users in an account that allows them; the scripts infra/aws/team.sh "
+             "and the policy are in the repository.")
     sgs = net.get("security_groups") or []
     if sgs:
         R.table("Security Groups", ["Group", "Inbound", "Outbound"],
-                [[g["name"].replace("semcache-", ""),
-                  "; ".join(f"{x['port']} from {x['peer'].replace('semcache-', '')}" for x in g["inbound"]) or "none",
-                  "; ".join(f"{x['port']} to {x['peer'].replace('semcache-', '')}" for x in g["outbound"]) or "none"]
-                 for g in sgs], [1100, 1900, 2040], font=7)
+                [[sg_label(g["name"]).replace("semcache-", ""),
+                  "; ".join(f"{x['port']} from {sg_label(x['peer']).replace('semcache-', '')}"
+                            for x in g["inbound"]) or "none (no inbound rule)",
+                  "; ".join(f"{x['port']} to {sg_label(x['peer']).replace('semcache-', '')}"
+                            for x in g["outbound"]) or "none"]
+                 for g in sgs], [1000, 2000, 2040], font=7)
     R.text("Network: only the ALB and the NAT gateway are in public subnets. The public route table sends 0.0.0.0/0 "
            "to the Internet gateway; the private route table sends 0.0.0.0/0 to the NAT gateway, so instances and "
            "tasks make outbound calls but cannot be reached from the Internet. No security group opens SSH; the "
@@ -458,7 +486,7 @@ def main():
     R.check("Billing or usage screenshot supporting the cost reported in Section IV-D (below).")
     shots = j("screenshots.json") or []
     for s in shots:
-        R.figure(run / "screenshots" / s["file"], s["caption"], wide=True)
+        R.figure(run / "screenshots" / s["file"], s["caption"])   # column width: about four per page
 
     out = run / "deliverables"
     out.mkdir(exist_ok=True)

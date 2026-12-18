@@ -10,3 +10,6 @@ __pycache__/
 # third-party slide helper scripts (optional; build_slides.js falls back without them)
 tools/
 config/report_private.json
+# console screenshots (in the report appendix and the submission ZIP)
+evidence/
+submission/

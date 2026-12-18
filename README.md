@@ -28,6 +28,27 @@ on a laptop.
 | Monitoring | CloudWatch Logs (`/semcache/app`, `/semcache/pipeline`, `/semcache/bootstrap`, `/semcache/fargate`), custom metrics (namespace `SemCache`), dashboard `semcache-dashboard`, 3 alarms → SNS |
 | Automation | Lambda `semcache-idle-stopper` (EventBridge, every 15 min) stops the worker when idle |
 
+## Where each rubric item is
+
+| Item | Evidence |
+|---|---|
+| A1 problem + papers | report Sections I–II (GPTCache, MeanCache, vCache, …) |
+| A2 prototype on real data | Quora Question Pairs (404k pairs) → S3 → fine-tuning on EC2 → live gateway behind the ALB (`http://<AlbUrl>/`) |
+| A3 results vs baseline | report Section VII, `results/<run>/tables.md`, figures `fig*.png`; every number is rerun by the commands below |
+| A4 repository | this README (setup, AWS configuration, rerun commands) |
+| B1 diagram | `results/<run>/figures/architecture_aws.drawio` (+ `.png`), drawn from the live deployment (`aws_evidence.json`) |
+| B2 EC2 | worker `m7i-flex.large` runs the real workload; AMI, key pair, user data (`semcache.yaml` → `bootstrap.sh`), 60 GB gp3 EBS, `env_<job>.json` + CloudWatch logs; idle-stopper Lambda and `worker.sh stop` |
+| B3 S3 | `raw/`, `processed/`, `results/`; Block Public Access, versioning, lifecycle (raw/ → Standard-IA after 30 d); code uses boto3 (`src/semcache/storage.py`) |
+| B4 IAM | roles + instance profiles only, no access keys, least-privilege policies in `semcache.yaml`; IAM users are blocked by the free-plan account (explicit deny), see report IV-C |
+| B5 network | 2 public + 2 private subnets, route tables, NAT, S3 endpoint; no SSH anywhere, web port 8000 only from the ALB |
+| B6 scaling | ASG 2–4 across eu-north-1a/1b with a launch template behind the ALB; `load_test` → `fig10_autoscaling.png` and the ASG activity history (2 → 4) |
+| B7 monitoring | CloudWatch dashboard `semcache-dashboard`, log groups `/semcache/*`, 3 alarms → SNS |
+| C1 containers | `Dockerfile` → ECR `semcache-gateway` → ECS Fargate service (ALB :8080), job `build_image` |
+| C2 Lambda | `semcache-idle-stopper` (own role, EventBridge every 15 min, logs in `/aws/lambda/semcache-idle-stopper`) |
+| C3 CloudFormation | `infra/aws/semcache.yaml`, deployed as stack `semcache` (64 resources) |
+
+Console screenshots of all of the above are in the report appendix (`results/<run>/screenshots/`).
+
 ## Repository layout
 
 ```
@@ -45,15 +66,15 @@ config/prices.json          Bedrock and EC2 prices (AWS Price List API)
 
 * Region: `eu-north-1` (Europe – Stockholm). Any region with Amazon Bedrock Nova Lite works; pass `AWS_REGION`.
 * Account: an AWS account (free plan works) with permission to create the resources above. The account used for the
-  results is an AWS free-plan "project", which denies creating IAM users and groups; team members are invited with
-  the console's *Manage team* feature. The stack therefore only creates IAM **roles** and managed policies.
+  results is an AWS free-plan "project", which denies creating IAM users and groups (explicit deny), so the stack
+  only creates IAM **roles** and managed policies; `semcache-team-policy` holds the per-member permissions for an account that allows IAM users (`infra/aws/team.sh`).
 * Bedrock: Amazon Nova models are available without a model-access request.
 * Quotas: ≥ 10 vCPU of standard on-demand instances (worker 2 + web group up to 4 × 2).
 
 ## Reproduce everything (AWS CloudShell, bash)
 
 ```bash
-git clone <this repository> semcache && cd semcache
+git clone https://github.com/eslammohamed17-source/cs489-semantic-cache-aws.git semcache && cd semcache
 bash infra/aws/deploy.sh                 # creates/updates the stack, uploads the code archive to S3
 bash infra/aws/status.sh                 # wait until the worker log shows "BOOTSTRAP DONE (worker)" (~10 min)
 bash infra/aws/run-experiments.sh        # starts all jobs on the EC2 worker through SSM (no SSH)
@@ -70,10 +91,18 @@ bash infra/aws/run-experiments.sh <run-id> "exp_eviction"          # Experiment 
 bash infra/aws/run-experiments.sh <run-id> "exp_latency"           # Experiment 3 (live, through the ALB)
 bash infra/aws/run-experiments.sh <run-id> "load_test"             # autoscaling test
 bash infra/aws/run-experiments.sh <run-id> "build_image"           # Docker → ECR → ECS Fargate
-bash infra/aws/run-experiments.sh <run-id> "collect_evidence make_architecture make_figures build_report build_slides"
+bash infra/aws/run-experiments.sh <run-id> "collect_evidence make_architecture make_drawio make_figures build_report build_slides"
 ```
 
-Code changes: `bash infra/aws/push-code.sh [--web]` (uploads the archive and updates the worker / web instances).
+The draw.io diagram (`architecture_aws.drawio` + PNG) is generated from the live deployment (`aws_evidence.json`);
+the PNG export needs the draw.io desktop app on the worker, installed once with
+
+```bash
+source infra/aws/common.sh && ssm_run "$(worker_id)" "bash /opt/semcache/infra/aws/drawio_setup.sh"
+```
+
+Code changes: `bash infra/aws/push-code.sh [--web]` (uploads the archive and updates the worker / web instances; files
+are replaced with new inodes, so a pipeline that is running is not disturbed).
 
 Every job writes `env_<job>.json` with the EC2 (or ECS) identity read from the instance metadata service, and
 `aws_evidence.json` records the deployed configuration read from the AWS APIs. Seed: 42.

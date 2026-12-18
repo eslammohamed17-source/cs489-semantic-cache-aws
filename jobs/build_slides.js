@@ -143,7 +143,7 @@ bullets(s, [
 
 // ---- 4 architecture ---------------------------------------------------------------------------
 pres.addSection({ title: "Cloud implementation" });
-s = content("Cloud implementation", "Everything runs on AWS: VPC across two Availability Zones");
+s = content("Cloud implementation", "Everything runs on AWS: one VPC, two AZs");
 s.addImage({ path: path.join(D.figures, D.arch_png), x: 1.35, y: 1.4, w: 10.6, h: 5.45,
   sizing: { type: "contain", w: 10.6, h: 5.45 }, altText: "AWS architecture and data flow", objectName: "architecture" });
 s.addNotes(`One CloudFormation stack in ${D.aws.region}: VPC 10.0.0.0/16 with a public and a private subnet in each of two Availability Zones, Internet gateway, NAT gateway, S3 gateway endpoint. The ALB is in the public subnets; the EC2 worker, the Auto Scaling group and the Fargate task are in private subnets. S3 bucket ${D.bucket} (Block Public Access, versioning). The LLM is Amazon Bedrock ${D.llm}. IAM roles on every instance, task and Lambda; no access keys; no SSH (Systems Manager).`);
