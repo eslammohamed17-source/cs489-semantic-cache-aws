@@ -1,0 +1,23 @@
+{
+  "agent": {"metrics_collection_interval": 60, "run_as_user": "root"},
+  "metrics": {
+    "namespace": "CWAgent",
+    "append_dimensions": {"InstanceId": "${aws:InstanceId}"},
+    "metrics_collected": {
+      "mem": {"measurement": ["mem_used_percent"]},
+      "disk": {"measurement": ["used_percent"], "resources": ["/"]}
+    }
+  },
+  "logs": {
+    "logs_collected": {
+      "files": {
+        "collect_list": [
+          {"file_path": "/opt/semcache/logs/run-*.log", "log_group_name": "/__PROJECT__/pipeline",
+           "log_stream_name": "{instance_id}-pipeline", "timezone": "UTC"},
+          {"file_path": "/var/log/semcache-bootstrap.log", "log_group_name": "/__PROJECT__/bootstrap",
+           "log_stream_name": "{instance_id}-worker", "timezone": "UTC"}
+        ]
+      }
+    }
+  }
+}

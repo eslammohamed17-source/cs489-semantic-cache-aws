@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Semantic Cache Gateway – live demo</title>
+<style>
+  :root { --ink:#1d2433; --muted:#5b6478; --line:#dfe3ea; --bg:#f6f7f9; --card:#fff;
+          --hit:#1f7a4d; --hitbg:#e6f4ec; --miss:#8a4b08; --missbg:#fdf1e2; --accent:#2f5fd0; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color:var(--ink); background:var(--bg); }
+  header { padding:20px 28px 12px; border-bottom:1px solid var(--line); background:var(--card); }
+  h1 { font-size:20px; margin:0 0 4px; }
+  .sub { color:var(--muted); font-size:13px; }
+  main { max-width:1100px; margin:0 auto; padding:20px 28px 40px; display:grid; grid-template-columns: 1fr 340px; gap:20px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px 18px; }
+  .card h2 { font-size:14px; margin:0 0 10px; color:var(--muted); font-weight:600; text-transform:uppercase; letter-spacing:.04em; }
+  textarea { width:100%; min-height:70px; padding:10px; font:inherit; border:1px solid var(--line); border-radius:8px; resize:vertical; }
+  input, select { font:inherit; padding:6px 8px; border:1px solid var(--line); border-radius:6px; }
+  button { font:inherit; padding:7px 14px; border-radius:6px; border:1px solid var(--accent); background:var(--accent); color:#fff; cursor:pointer; }
+  button.ghost { background:#fff; color:var(--accent); }
+  button:disabled { opacity:.5; cursor:wait; }
+  .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-top:10px; }
+  .examples button { background:#fff; color:var(--ink); border-color:var(--line); font-size:13px; padding:4px 10px; }
+  .badge { display:inline-block; padding:2px 10px; border-radius:999px; font-weight:600; font-size:13px; }
+  .badge.hit { background:var(--hitbg); color:var(--hit); }
+  .badge.llm { background:var(--missbg); color:var(--miss); }
+  .answer { white-space:pre-wrap; margin:10px 0; padding:10px 12px; background:var(--bg); border-radius:8px; }
+  .kv { display:grid; grid-template-columns: 140px 1fr; gap:2px 10px; font-size:13px; }
+  .kv div:nth-child(odd) { color:var(--muted); }
+  .stat { display:flex; justify-content:space-between; padding:5px 0; border-bottom:1px solid var(--line); font-size:14px; }
+  .stat:last-child { border-bottom:0; }
+  .stat b { font-variant-numeric: tabular-nums; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  td, th { text-align:left; padding:5px 4px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { color:var(--muted); font-weight:600; }
+  .err { color:#b42318; font-size:13px; margin-top:8px; }
+  @media (max-width: 860px) { main { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Semantic Cache Gateway for Cloud-Hosted LLMs</h1>
+  <div class="sub" id="env">connecting…</div>
+</header>
+<main>
+  <section>
+    <div class="card">
+      <h2>Ask</h2>
+      <textarea id="prompt" placeholder="Type a question, then ask a paraphrase of it…"></textarea>
+      <div class="row examples" id="examples"></div>
+      <div class="row">
+        <button id="askBtn">Ask</button>
+        <label>mode <select id="mode"><option>semantic</option><option>exact</option><option>none</option></select></label>
+        <span class="sub">“none” always calls the LLM (baseline)</span>
+      </div>
+      <div class="err" id="err"></div>
+    </div>
+    <div class="card" style="margin-top:16px" id="resultCard" hidden>
+      <h2>Result</h2>
+      <span class="badge" id="srcBadge"></span>
+      <div class="answer" id="answer"></div>
+      <div class="kv" id="details"></div>
+    </div>
+    <div class="card" style="margin-top:16px">
+      <h2>Most recent cache entries</h2>
+      <table><thead><tr><th>Cached prompt</th><th>Hits</th><th>Cost of original call</th></tr></thead><tbody id="entries"></tbody></table>
+    </div>
+  </section>
+  <aside>
+    <div class="card">
+      <h2>Connection</h2>
+      <label class="sub">API key</label>
+      <input id="key" type="password" style="width:100%" placeholder="X-API-Key">
+    </div>
+    <div class="card" style="margin-top:16px">
+      <h2>Cache settings</h2>
+      <div class="row" style="margin-top:0">
+        <label>threshold <input id="thr" type="number" min="0.5" max="1" step="0.01" style="width:80px"></label>
+        <button class="ghost" id="applyBtn">Apply</button>
+      </div>
+      <div class="row"><button class="ghost" id="resetBtn">Empty cache &amp; reset counters</button></div>
+    </div>
+    <div class="card" style="margin-top:16px">
+      <h2>Live statistics</h2>
+      <div id="stats"></div>
+    </div>
+  </aside>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const EXAMPLES = [
+  "How can I learn Python quickly?", "What is the fastest way to learn Python?",
+  "What are the health benefits of green tea?", "Is green tea good for your health?",
+  "How do I improve my English speaking skills?", "How can I learn to cook rice?"
+];
+$("key").value = localStorage.getItem("semcacheKey") || "";
+$("key").addEventListener("change", () => { localStorage.setItem("semcacheKey", $("key").value); refresh(); });
+EXAMPLES.forEach(t => { const b = document.createElement("button"); b.textContent = t; b.onclick = () => { $("prompt").value = t; }; $("examples").appendChild(b); });
+
+async function api(path, body) {
+  const opt = { method: body ? "POST" : "GET", headers: { "X-API-Key": $("key").value, "Content-Type": "application/json" } };
+  if (body) opt.body = JSON.stringify(body);
+  const r = await fetch(path, opt);
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.detail || r.statusText);
+  return j;
+}
+const usd = x => x == null ? "–" : "$" + Number(x).toFixed(6);
+const ms = x => x == null ? "–" : Math.round(x).toLocaleString() + " ms";
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+
+async function ask() {
+  const prompt = $("prompt").value.trim(); if (!prompt) return;
+  $("askBtn").disabled = true; $("err").textContent = "";
+  try {
+    const r = await api("/v1/ask", { prompt, mode: $("mode").value });
+    $("resultCard").hidden = false;
+    const hit = r.source === "cache";
+    $("srcBadge").className = "badge " + (hit ? "hit" : "llm");
+    $("srcBadge").textContent = hit ? "CACHE HIT – no LLM call" : "LLM CALL (" + r.llm_model + ")";
+    $("answer").textContent = r.answer;
+    const rows = [
+      ["similarity", r.similarity == null ? "–" : r.similarity + (r.threshold != null ? "  (threshold " + r.threshold + ")" : "")],
+      [hit ? "matched prompt" : "nearest cached", r.matched_prompt || r.nearest_prompt || "–"],
+      ["latency total", ms(r.latency_ms.total)],
+      ["  embed / search", r.latency_ms.embed + " ms / " + r.latency_ms.search + " ms"],
+      ["  LLM", r.latency_ms.llm ? ms(r.latency_ms.llm) : "–"],
+      ["tokens (in / out)", r.tokens.prompt + " / " + r.tokens.completion],
+      ["cost of this request", usd(r.cost_usd)], ["money saved", usd(r.saved_usd)],
+      ["served by (EC2 / AZ)", r.served_by || "–"]];
+    $("details").innerHTML = rows.map(([k, v]) => `<div>${esc(k)}</div><div>${esc(v)}</div>`).join("");
+  } catch (e) { $("err").textContent = e.message; }
+  $("askBtn").disabled = false; refresh();
+}
+async function refresh() {
+  try {
+    const s = await api("/v1/stats");
+    const rows = [["requests", s.requests], ["cache hits", s.cache_hits], ["hit rate", (100 * s.hit_rate).toFixed(1) + "%"],
+      ["LLM calls", s.llm_calls], ["money spent", usd(s.cost_spent_usd)], ["money saved", usd(s.cost_saved_usd)],
+      ["cost reduction", (100 * s.cost_reduction).toFixed(1) + "%"], ["avg latency – hit", ms(s.avg_hit_latency_ms)],
+      ["avg latency – LLM", ms(s.avg_llm_latency_ms)], ["cache size", s.semantic_cache_size]];
+    $("stats").innerHTML = rows.map(([k, v]) => `<div class="stat"><span>${k}</span><b>${esc(v)}</b></div>`).join("");
+    if (document.activeElement !== $("thr")) $("thr").value = s.config.threshold;
+    const e = await api("/v1/cache?limit=10");
+    $("entries").innerHTML = e.map(x => `<tr><td>${esc(x.prompt)}</td><td>${x.hits}</td><td>${usd(x.cost_usd)}</td></tr>`).join("");
+  } catch (e) { $("stats").innerHTML = `<div class="err">${esc(e.message)}</div>`; }
+}
+$("askBtn").onclick = ask;
+$("prompt").addEventListener("keydown", e => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) ask(); });
+$("applyBtn").onclick = async () => { try { await api("/v1/admin/config", { threshold: parseFloat($("thr").value) }); refresh(); } catch (e) { $("err").textContent = e.message; } };
+$("resetBtn").onclick = async () => { try { await api("/v1/admin/reset", {}); $("resultCard").hidden = true; refresh(); } catch (e) { $("err").textContent = e.message; } };
+fetch("/healthz").then(r => r.json()).then(h => {
+  $("env").innerHTML = `Running on ${esc(h.provider || "?")} ${esc(h.instance_type || "")} · served by ${esc(h.served_by || "?")} in ${esc(h.region || "?")} · embeddings: ${esc(h.embed_model_label)} · LLM: ${esc(h.llm_model)} via Amazon Bedrock · <a href="/results">experiment results</a>`;
+});
+refresh();
+</script>
+</body>
+</html>

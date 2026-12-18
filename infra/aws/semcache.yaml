@@ -1,0 +1,1102 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  CS489 Project 4 - Semantic caching for cloud-hosted LLM applications. Main stack: VPC with public and
+  private subnets in two Availability Zones, NAT gateway, S3 data lake, IAM roles (least privilege),
+  EC2 worker for data processing / training / experiments, web Auto Scaling group behind an Application
+  Load Balancer, ECR + ECS Fargate, Lambda idle-stopper, CloudWatch logs, dashboard and alarms.
+
+Parameters:
+  Project:
+    Type: String
+    Default: semcache
+    AllowedPattern: "[a-z][a-z0-9-]{2,20}"
+  AzA:
+    Type: AWS::EC2::AvailabilityZone::Name
+    Default: us-east-1a
+  AzB:
+    Type: AWS::EC2::AvailabilityZone::Name
+    Default: us-east-1b
+  UbuntuAmi:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id
+    Description: Canonical Ubuntu Server 24.04 LTS (x86_64), resolved from the public SSM parameter
+  WorkerInstanceType:
+    Type: String
+    Default: m7i-flex.large
+    Description: Batch instance for preprocessing, fine-tuning, embedding and the experiments
+  WorkerVolumeGb:
+    Type: Number
+    Default: 60
+  WebInstanceType:
+    Type: String
+    Default: c7i-flex.large
+    Description: Instances of the gateway Auto Scaling group
+  WebMinSize:
+    Type: Number
+    Default: 2
+  WebMaxSize:
+    Type: Number
+    Default: 4
+  CpuTargetPercent:
+    Type: Number
+    Default: 50
+    Description: Target-tracking scaling keeps the average CPU of the web group near this value
+  BedrockModelId:
+    Type: String
+    Default: amazon.nova-lite-v1:0
+  DemoIngressCidr:
+    Type: String
+    Default: 0.0.0.0/0
+    Description: Who may reach the public demo endpoint on the ALB (ports 80 and 8080)
+  FargateDesiredCount:
+    Type: Number
+    Default: 0
+    Description: Set to 1 after the pipeline has pushed the gateway image to ECR
+  IdleStopMinutes:
+    Type: Number
+    Default: 45
+  AlarmEmail:
+    Type: String
+    Default: ""
+    Description: Optional e-mail address for alarm notifications (SNS)
+
+Conditions:
+  HasAlarmEmail: !Not [!Equals [!Ref AlarmEmail, ""]]
+
+Resources:
+  # ------------------------------------------------------------------ networking
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags: [{Key: Name, Value: !Sub "${Project}-vpc"}, {Key: Project, Value: !Ref Project}]
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags: [{Key: Name, Value: !Sub "${Project}-igw"}, {Key: Project, Value: !Ref Project}]
+
+  InternetGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties: {VpcId: !Ref Vpc, InternetGatewayId: !Ref InternetGateway}
+
+  PublicSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.0.0/24
+      AvailabilityZone: !Ref AzA
+      MapPublicIpOnLaunch: false
+      Tags: [{Key: Name, Value: !Sub "${Project}-public-a"}, {Key: Project, Value: !Ref Project}, {Key: Tier, Value: public}]
+
+  PrivateSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.1.0/24
+      AvailabilityZone: !Ref AzA
+      Tags: [{Key: Name, Value: !Sub "${Project}-private-a"}, {Key: Project, Value: !Ref Project}, {Key: Tier, Value: private}]
+
+  PublicSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.2.0/24
+      AvailabilityZone: !Ref AzB
+      MapPublicIpOnLaunch: false
+      Tags: [{Key: Name, Value: !Sub "${Project}-public-b"}, {Key: Project, Value: !Ref Project}, {Key: Tier, Value: public}]
+
+  PrivateSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.3.0/24
+      AvailabilityZone: !Ref AzB
+      Tags: [{Key: Name, Value: !Sub "${Project}-private-b"}, {Key: Project, Value: !Ref Project}, {Key: Tier, Value: private}]
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{Key: Name, Value: !Sub "${Project}-public-rt"}, {Key: Project, Value: !Ref Project}]
+
+  PublicDefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnetARouteTable:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref PublicSubnetA, RouteTableId: !Ref PublicRouteTable}
+
+  PublicSubnetBRouteTable:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref PublicSubnetB, RouteTableId: !Ref PublicRouteTable}
+
+  NatEip:
+    Type: AWS::EC2::EIP
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      Domain: vpc
+      Tags: [{Key: Name, Value: !Sub "${Project}-nat-eip"}, {Key: Project, Value: !Ref Project}]
+
+  NatGateway:
+    Type: AWS::EC2::NatGateway
+    Properties:
+      AllocationId: !GetAtt NatEip.AllocationId
+      SubnetId: !Ref PublicSubnetA
+      Tags: [{Key: Name, Value: !Sub "${Project}-nat"}, {Key: Project, Value: !Ref Project}]
+
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{Key: Name, Value: !Sub "${Project}-private-rt"}, {Key: Project, Value: !Ref Project}]
+
+  PrivateDefaultRoute:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGateway
+
+  PrivateSubnetARouteTable:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref PrivateSubnetA, RouteTableId: !Ref PrivateRouteTable}
+
+  PrivateSubnetBRouteTable:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref PrivateSubnetB, RouteTableId: !Ref PrivateRouteTable}
+
+  S3GatewayEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref Vpc
+      VpcEndpointType: Gateway
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.s3"
+      RouteTableIds: [!Ref PrivateRouteTable, !Ref PublicRouteTable]
+
+  # ------------------------------------------------------------------ security groups
+  AlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Public ALB - HTTP 80 (EC2 gateway) and 8080 (Fargate gateway) only
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: !Ref DemoIngressCidr, Description: "demo endpoint (EC2 Auto Scaling group)"}
+        - {IpProtocol: tcp, FromPort: 8080, ToPort: 8080, CidrIp: !Ref DemoIngressCidr, Description: "demo endpoint (ECS Fargate)"}
+      SecurityGroupEgress:
+        - {IpProtocol: tcp, FromPort: 8000, ToPort: 8000, CidrIp: 10.0.0.0/16, Description: "to the gateway targets in the VPC"}
+      Tags: [{Key: Name, Value: !Sub "${Project}-alb-sg"}, {Key: Project, Value: !Ref Project}]
+
+  WebSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Gateway instances - port 8000 from the ALB only; no SSH
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 8000, ToPort: 8000, SourceSecurityGroupId: !Ref AlbSecurityGroup, Description: "from the ALB only"}
+      SecurityGroupEgress:
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0, Description: "HTTPS to AWS APIs (Bedrock, S3, SSM, CloudWatch) and package mirrors via NAT"}
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0, Description: "Ubuntu package mirror via NAT"}
+      Tags: [{Key: Name, Value: !Sub "${Project}-web-sg"}, {Key: Project, Value: !Ref Project}]
+
+  WorkerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Batch worker - no inbound rules at all (managed through SSM); outbound HTTP/HTTPS only
+      VpcId: !Ref Vpc
+      SecurityGroupEgress:
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0, Description: "HTTPS to AWS APIs, Hugging Face and package mirrors via NAT"}
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0, Description: "HTTP to the ALB and the Ubuntu package mirror via NAT"}
+      Tags: [{Key: Name, Value: !Sub "${Project}-worker-sg"}, {Key: Project, Value: !Ref Project}]
+
+  WorkerToAlb8080:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !Ref WorkerSecurityGroup
+      IpProtocol: tcp
+      FromPort: 8080
+      ToPort: 8080
+      CidrIp: 0.0.0.0/0
+      Description: to the Fargate listener of the ALB (load and latency tests)
+
+  TaskSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Fargate gateway tasks - port 8000 from the ALB only
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 8000, ToPort: 8000, SourceSecurityGroupId: !Ref AlbSecurityGroup, Description: "from the ALB only"}
+      SecurityGroupEgress:
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0, Description: "HTTPS to AWS APIs and Hugging Face via NAT"}
+      Tags: [{Key: Name, Value: !Sub "${Project}-task-sg"}, {Key: Project, Value: !Ref Project}]
+
+  # ------------------------------------------------------------------ storage, secret, logs
+  DataBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Join ["-", [!Ref Project, data, !Select [0, !Split ["-", !Select [2, !Split ["/", !Ref "AWS::StackId"]]]]]]
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules: [{ObjectOwnership: BucketOwnerEnforced}]
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+            BucketKeyEnabled: true
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-old-versions-after-30-days
+            Status: Enabled
+            NoncurrentVersionExpiration: {NoncurrentDays: 30}
+          - Id: abort-incomplete-multipart-uploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload: {DaysAfterInitiation: 2}
+          - Id: raw-to-standard-ia-after-30-days
+            Status: Enabled
+            Prefix: raw/
+            Transitions: [{StorageClass: STANDARD_IA, TransitionInDays: 30}]
+      Tags: [{Key: Project, Value: !Ref Project}]
+
+  DataBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref DataBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource: [!GetAtt DataBucket.Arn, !Sub "${DataBucket.Arn}/*"]
+            Condition: {Bool: {"aws:SecureTransport": "false"}}
+
+  ApiKeySecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub "${Project}/demo-api-key"
+      Description: X-API-Key of the demo gateway (read at boot by the instances; never stored in code)
+      GenerateSecretString: {PasswordLength: 24, ExcludePunctuation: true}
+      Tags: [{Key: Project, Value: !Ref Project}]
+
+  PipelineLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties: {LogGroupName: !Sub "/${Project}/pipeline", RetentionInDays: 30}
+  AppLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties: {LogGroupName: !Sub "/${Project}/app", RetentionInDays: 30}
+  BootstrapLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties: {LogGroupName: !Sub "/${Project}/bootstrap", RetentionInDays: 30}
+  FargateLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties: {LogGroupName: !Sub "/${Project}/fargate", RetentionInDays: 30}
+  IdleStopperLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties: {LogGroupName: !Sub "/aws/lambda/${Project}-idle-stopper", RetentionInDays: 30}
+
+  KeyPair:
+    Type: AWS::EC2::KeyPair
+    Properties:
+      KeyName: !Sub "${Project}-key"
+      KeyType: ed25519
+      Tags: [{Key: Project, Value: !Ref Project}]
+
+  # ------------------------------------------------------------------ IAM (least privilege)
+  ServePolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub "${Project}-serve-policy"
+      Description: Gateway (EC2 web group and ECS task) - read config/model/results, write its own logs, call one Bedrock model
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: ListOnlyNeededPrefixes
+            Effect: Allow
+            Action: s3:ListBucket
+            Resource: !GetAtt DataBucket.Arn
+            Condition: {StringLike: {"s3:prefix": ["deploy/*", "results/*", "processed/qqp/models/*"]}}
+          - Sid: ReadConfigModelAndResults
+            Effect: Allow
+            Action: s3:GetObject
+            Resource:
+              - !Sub "${DataBucket.Arn}/deploy/*"
+              - !Sub "${DataBucket.Arn}/results/*"
+              - !Sub "${DataBucket.Arn}/processed/qqp/models/*"
+          - Sid: WriteServiceLogs
+            Effect: Allow
+            Action: s3:PutObject
+            Resource: !Sub "${DataBucket.Arn}/results/service_logs/*"
+          - Sid: InvokeOneModel
+            Effect: Allow
+            Action: bedrock:InvokeModel
+            Resource: !Sub "arn:aws:bedrock:${AWS::Region}::foundation-model/${BedrockModelId}"
+          - Sid: ReadDemoApiKey
+            Effect: Allow
+            Action: secretsmanager:GetSecretValue
+            Resource: !Ref ApiKeySecret
+          - Sid: OwnMetricNamespaces
+            Effect: Allow
+            Action: cloudwatch:PutMetricData
+            Resource: "*"
+            Condition: {StringEquals: {"cloudwatch:namespace": ["SemCache", "CWAgent"]}}
+          - Sid: ShipLogs
+            Effect: Allow
+            Action: [logs:CreateLogStream, logs:PutLogEvents, logs:DescribeLogStreams]
+            Resource:
+              - !GetAtt AppLogGroup.Arn
+              - !GetAtt BootstrapLogGroup.Arn
+          - Sid: CloudWatchAgentDescribe
+            Effect: Allow
+            Action: [ec2:DescribeTags, ec2:DescribeVolumes, logs:DescribeLogGroups]
+            Resource: "*"
+
+  WorkerPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub "${Project}-worker-policy"
+      Description: Batch worker - read/write the data lake, publish the gateway config and image, read deployment metadata for the report
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: ListBucket
+            Effect: Allow
+            Action: [s3:ListBucket, s3:GetBucketLocation, s3:GetBucketVersioning, s3:GetBucketPublicAccessBlock,
+                     s3:GetEncryptionConfiguration, s3:GetLifecycleConfiguration, s3:GetBucketPolicy]
+            Resource: !GetAtt DataBucket.Arn
+          - Sid: ReadWriteDataLake
+            Effect: Allow
+            Action: [s3:GetObject, s3:PutObject]
+            Resource:
+              - !Sub "${DataBucket.Arn}/raw/*"
+              - !Sub "${DataBucket.Arn}/processed/*"
+              - !Sub "${DataBucket.Arn}/results/*"
+              - !Sub "${DataBucket.Arn}/deploy/*"
+          - Sid: ReadDemoApiKey
+            Effect: Allow
+            Action: secretsmanager:GetSecretValue
+            Resource: !Ref ApiKeySecret
+          - Sid: OwnMetricNamespaces
+            Effect: Allow
+            Action: cloudwatch:PutMetricData
+            Resource: "*"
+            Condition: {StringEquals: {"cloudwatch:namespace": ["SemCache", "CWAgent"]}}
+          - Sid: ShipLogs
+            Effect: Allow
+            Action: [logs:CreateLogStream, logs:PutLogEvents, logs:DescribeLogStreams]
+            Resource:
+              - !GetAtt PipelineLogGroup.Arn
+              - !GetAtt BootstrapLogGroup.Arn
+          - Sid: PushGatewayImage
+            Effect: Allow
+            Action: [ecr:BatchCheckLayerAvailability, ecr:InitiateLayerUpload, ecr:UploadLayerPart,
+                     ecr:CompleteLayerUpload, ecr:PutImage, ecr:BatchGetImage, ecr:DescribeImages]
+            Resource: !GetAtt EcrRepository.Arn
+          - Sid: EcrLogin
+            Effect: Allow
+            Action: ecr:GetAuthorizationToken
+            Resource: "*"
+          - Sid: RolloutFargateService
+            Effect: Allow
+            Action: [ecs:UpdateService, ecs:DescribeServices]
+            Resource: !Ref EcsService
+          - Sid: ReadOnlyDeploymentMetadata
+            Effect: Allow
+            Action:
+              - ec2:DescribeInstances
+              - ec2:DescribeImages
+              - ec2:DescribeVolumes
+              - ec2:DescribeKeyPairs
+              - ec2:DescribeVpcs
+              - ec2:DescribeSubnets
+              - ec2:DescribeRouteTables
+              - ec2:DescribeNatGateways
+              - ec2:DescribeInternetGateways
+              - ec2:DescribeSecurityGroups
+              - ec2:DescribeVpcEndpoints
+              - ec2:DescribeTags
+              - ec2:DescribeLaunchTemplateVersions
+              - autoscaling:DescribeAutoScalingGroups
+              - autoscaling:DescribeScalingActivities
+              - autoscaling:DescribePolicies
+              - elasticloadbalancing:DescribeLoadBalancers
+              - elasticloadbalancing:DescribeTargetGroups
+              - elasticloadbalancing:DescribeTargetHealth
+              - elasticloadbalancing:DescribeListeners
+              - cloudwatch:GetMetricData
+              - cloudwatch:GetMetricStatistics
+              - cloudwatch:DescribeAlarms
+              - cloudwatch:ListDashboards
+              - logs:DescribeLogGroups
+              - ecs:DescribeTasks
+              - ecs:ListTasks
+              - ecs:DescribeClusters
+              - lambda:GetFunctionConfiguration
+              - cloudformation:DescribeStacks
+              - cloudformation:ListStackResources
+              - iam:GetRole
+              - iam:ListAttachedRolePolicies
+              - iam:GetPolicy
+              - iam:GetPolicyVersion
+              - iam:GetGroup
+              - pricing:GetProducts
+            Resource: "*"
+          - Sid: ReadIdleStopperLogs
+            Effect: Allow
+            Action: [logs:FilterLogEvents]
+            Resource: !GetAtt IdleStopperLogGroup.Arn
+
+  WorkerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${Project}-worker-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{Effect: Allow, Principal: {Service: ec2.amazonaws.com}, Action: sts:AssumeRole}]
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+        - !Ref WorkerPolicy
+      Tags: [{Key: Project, Value: !Ref Project}]
+
+  WorkerInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties: {InstanceProfileName: !Sub "${Project}-worker-profile", Roles: [!Ref WorkerRole]}
+
+  WebRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${Project}-web-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{Effect: Allow, Principal: {Service: ec2.amazonaws.com}, Action: sts:AssumeRole}]
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+        - !Ref ServePolicy
+      Tags: [{Key: Project, Value: !Ref Project}]
+
+  WebInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties: {InstanceProfileName: !Sub "${Project}-web-profile", Roles: [!Ref WebRole]}
+
+  TaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${Project}-task-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{Effect: Allow, Principal: {Service: ecs-tasks.amazonaws.com}, Action: sts:AssumeRole}]
+      ManagedPolicyArns: [!Ref ServePolicy]
+      Tags: [{Key: Project, Value: !Ref Project}]
+
+  TaskExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${Project}-task-execution-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{Effect: Allow, Principal: {Service: ecs-tasks.amazonaws.com}, Action: sts:AssumeRole}]
+      ManagedPolicyArns: [arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy]
+      Policies:
+        - PolicyName: read-api-key
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement: [{Effect: Allow, Action: secretsmanager:GetSecretValue, Resource: !Ref ApiKeySecret}]
+
+  IdleStopperRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${Project}-idle-stopper-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: sts:AssumeRole}]
+      Policies:
+        - PolicyName: stop-idle-worker
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt IdleStopperLogGroup.Arn
+              - Effect: Allow
+                Action: [ec2:DescribeInstances, cloudwatch:GetMetricStatistics]
+                Resource: "*"
+              - Effect: Allow
+                Action: ec2:StopInstances
+                Resource: !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:instance/*"
+                Condition:
+                  StringEquals: {"aws:ResourceTag/Project": !Ref Project, "aws:ResourceTag/Role": worker}
+
+  TeamPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub "${Project}-team-policy"
+      Description: Team members - view the project, read the data lake, start/stop/connect to project instances, change own password
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: ViewProjectServices
+            Effect: Allow
+            Action:
+              - cloudformation:Describe*
+              - cloudformation:List*
+              - cloudformation:GetTemplate
+              - ec2:Describe*
+              - autoscaling:Describe*
+              - elasticloadbalancing:Describe*
+              - cloudwatch:Describe*
+              - cloudwatch:Get*
+              - cloudwatch:List*
+              - logs:Describe*
+              - logs:Get*
+              - logs:FilterLogEvents
+              - logs:StartQuery
+              - logs:StopQuery
+              - ecs:Describe*
+              - ecs:List*
+              - ecr:Describe*
+              - ecr:List*
+              - lambda:Get*
+              - lambda:List*
+              - events:Describe*
+              - events:List*
+              - ssm:DescribeInstanceInformation
+              - ssm:DescribeSessions
+              - ssm:GetConnectionStatus
+              - s3:ListAllMyBuckets
+              - iam:GetAccountPasswordPolicy
+            Resource: "*"
+          - Sid: ReadDataLake
+            Effect: Allow
+            Action: [s3:ListBucket, s3:GetBucket*, s3:GetObject, s3:GetObjectVersion, s3:GetEncryptionConfiguration, s3:GetLifecycleConfiguration]
+            Resource: [!GetAtt DataBucket.Arn, !Sub "${DataBucket.Arn}/*"]
+          - Sid: OperateProjectInstances
+            Effect: Allow
+            Action: [ec2:StartInstances, ec2:StopInstances, ssm:StartSession]
+            Resource: !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:instance/*"
+            Condition: {StringEquals: {"aws:ResourceTag/Project": !Ref Project}}
+          - Sid: SessionManagerDocument
+            Effect: Allow
+            Action: ssm:StartSession
+            Resource: !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:document/SSM-SessionManagerRunShell"
+          - Sid: OwnSessions
+            Effect: Allow
+            Action: [ssm:TerminateSession, ssm:ResumeSession]
+            Resource: !Sub "arn:aws:ssm:*:*:session/${!aws:username}-*"
+          - Sid: OwnPassword
+            Effect: Allow
+            Action: [iam:ChangePassword, iam:GetUser]
+            Resource: !Sub "arn:aws:iam::${AWS::AccountId}:user/${!aws:username}"
+
+  # (Team members: this account type denies iam:CreateGroup/CreateUser; members are invited with the
+  #  console's "Manage team" feature and given access there. TeamPolicy documents the intended scope.)
+
+  # ------------------------------------------------------------------ EC2 worker (batch)
+  WorkerLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: !Sub "${Project}-worker-lt"
+      LaunchTemplateData:
+        ImageId: !Ref UbuntuAmi
+        InstanceType: !Ref WorkerInstanceType
+        KeyName: !Ref KeyPair
+        IamInstanceProfile: {Arn: !GetAtt WorkerInstanceProfile.Arn}
+        SecurityGroupIds: [!Ref WorkerSecurityGroup]
+        Monitoring: {Enabled: true}
+        MetadataOptions: {HttpTokens: required, HttpPutResponseHopLimit: 2, HttpEndpoint: enabled}
+        BlockDeviceMappings:
+          - DeviceName: /dev/sda1
+            Ebs: {VolumeSize: !Ref WorkerVolumeGb, VolumeType: gp3, Encrypted: true, DeleteOnTermination: true}
+        TagSpecifications:
+          - ResourceType: volume
+            Tags: [{Key: Name, Value: !Sub "${Project}-worker-root"}, {Key: Project, Value: !Ref Project}]
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            # semcache worker: preprocessing, fine-tuning, embeddings, experiments, report (see infra/aws/bootstrap.sh)
+            set -euo pipefail
+            exec > >(tee -a /var/log/semcache-bootstrap.log) 2>&1
+            echo "user data start $(date -u +%FT%TZ)"
+            cat > /etc/semcache.env <<EOF
+            ROLE=worker
+            PROJECT=${Project}
+            STACK_NAME=${AWS::StackName}
+            AWS_REGION=${AWS::Region}
+            AWS_DEFAULT_REGION=${AWS::Region}
+            S3_BUCKET=${DataBucket}
+            LLM_BACKEND=bedrock
+            BEDROCK_MODEL_ID=${BedrockModelId}
+            API_SECRET_ID=${ApiKeySecret}
+            ALB_URL=http://${LoadBalancer.DNSName}
+            FARGATE_URL=http://${LoadBalancer.DNSName}:8080
+            ASG_NAME=${Project}-web-asg
+            ECR_REPO=${EcrRepository.RepositoryUri}
+            ECS_CLUSTER=${EcsCluster}
+            ECS_SERVICE=${Project}-gateway
+            CW_NAMESPACE=SemCache
+            SERVICE_NAME=gateway
+            SEMCACHE_HOME=/opt/semcache
+            PYTHONPATH=/opt/semcache/src:/opt/semcache
+            SEMCACHE_LOGS=/opt/semcache/logs
+            HF_HOME=/opt/semcache/.hf
+            EOF
+            snap install aws-cli --classic
+            for i in $(seq 1 240); do
+              /snap/bin/aws s3 cp s3://${DataBucket}/deploy/semcache-src.tar.gz /tmp/src.tgz && break
+              echo "waiting for the code archive in S3"; sleep 15
+            done
+            mkdir -p /opt/semcache && tar -xzf /tmp/src.tgz -C /opt/semcache
+            bash /opt/semcache/infra/aws/bootstrap.sh worker
+
+  Worker:
+    Type: AWS::EC2::Instance
+    DependsOn: [PrivateDefaultRoute, PrivateSubnetARouteTable]
+    Properties:
+      LaunchTemplate:
+        LaunchTemplateId: !Ref WorkerLaunchTemplate
+        Version: !GetAtt WorkerLaunchTemplate.LatestVersionNumber
+      SubnetId: !Ref PrivateSubnetA
+      Tags:
+        - {Key: Name, Value: !Sub "${Project}-worker"}
+        - {Key: Project, Value: !Ref Project}
+        - {Key: Role, Value: worker}
+
+  # ------------------------------------------------------------------ web tier: ALB + Auto Scaling group
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub "${Project}-alb"
+      Scheme: internet-facing
+      Type: application
+      Subnets: [!Ref PublicSubnetA, !Ref PublicSubnetB]
+      SecurityGroups: [!Ref AlbSecurityGroup]
+      LoadBalancerAttributes:
+        - {Key: idle_timeout.timeout_seconds, Value: "120"}
+      Tags: [{Key: Project, Value: !Ref Project}]
+
+  WebTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub "${Project}-web-tg"
+      VpcId: !Ref Vpc
+      Protocol: HTTP
+      Port: 8000
+      TargetType: instance
+      HealthCheckPath: /healthz
+      HealthCheckIntervalSeconds: 15
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher: {HttpCode: "200"}
+      TargetGroupAttributes:
+        - {Key: stickiness.enabled, Value: "true"}
+        - {Key: stickiness.type, Value: lb_cookie}
+        - {Key: stickiness.lb_cookie.duration_seconds, Value: "3600"}
+        - {Key: deregistration_delay.timeout_seconds, Value: "30"}
+      Tags: [{Key: Project, Value: !Ref Project}]
+
+  HttpListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions: [{Type: forward, TargetGroupArn: !Ref WebTargetGroup}]
+
+  WebLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: !Sub "${Project}-web-lt"
+      LaunchTemplateData:
+        ImageId: !Ref UbuntuAmi
+        InstanceType: !Ref WebInstanceType
+        KeyName: !Ref KeyPair
+        IamInstanceProfile: {Arn: !GetAtt WebInstanceProfile.Arn}
+        SecurityGroupIds: [!Ref WebSecurityGroup]
+        Monitoring: {Enabled: true}
+        MetadataOptions: {HttpTokens: required, HttpPutResponseHopLimit: 1, HttpEndpoint: enabled}
+        BlockDeviceMappings:
+          - DeviceName: /dev/sda1
+            Ebs: {VolumeSize: 30, VolumeType: gp3, Encrypted: true, DeleteOnTermination: true}
+        TagSpecifications:
+          - ResourceType: instance
+            Tags: [{Key: Name, Value: !Sub "${Project}-web"}, {Key: Project, Value: !Ref Project}, {Key: Role, Value: web}]
+          - ResourceType: volume
+            Tags: [{Key: Name, Value: !Sub "${Project}-web-root"}, {Key: Project, Value: !Ref Project}]
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            # semcache web: the cache gateway behind the ALB (see infra/aws/bootstrap.sh)
+            set -euo pipefail
+            exec > >(tee -a /var/log/semcache-bootstrap.log) 2>&1
+            echo "user data start $(date -u +%FT%TZ)"
+            cat > /etc/semcache.env <<EOF
+            ROLE=web
+            PROJECT=${Project}
+            AWS_REGION=${AWS::Region}
+            AWS_DEFAULT_REGION=${AWS::Region}
+            S3_BUCKET=${DataBucket}
+            LLM_BACKEND=bedrock
+            BEDROCK_MODEL_ID=${BedrockModelId}
+            API_SECRET_ID=${ApiKeySecret}
+            CW_NAMESPACE=SemCache
+            SERVICE_NAME=gateway
+            SEMCACHE_HOME=/opt/semcache
+            PYTHONPATH=/opt/semcache/src:/opt/semcache
+            SEMCACHE_LOGS=/opt/semcache/logs
+            SEMCACHE_SERVICE_LOGS=/var/log/semcache
+            HF_HOME=/opt/semcache/.hf
+            EOF
+            snap install aws-cli --classic
+            for i in $(seq 1 240); do
+              /snap/bin/aws s3 cp s3://${DataBucket}/deploy/semcache-src.tar.gz /tmp/src.tgz && break
+              echo "waiting for the code archive in S3"; sleep 15
+            done
+            mkdir -p /opt/semcache && tar -xzf /tmp/src.tgz -C /opt/semcache
+            bash /opt/semcache/infra/aws/bootstrap.sh web
+
+  WebAutoScalingGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    DependsOn: [PrivateDefaultRoute, PrivateSubnetARouteTable, PrivateSubnetBRouteTable]
+    Properties:
+      AutoScalingGroupName: !Sub "${Project}-web-asg"
+      MinSize: !Ref WebMinSize
+      MaxSize: !Ref WebMaxSize
+      DesiredCapacity: !Ref WebMinSize
+      VPCZoneIdentifier: [!Ref PrivateSubnetA, !Ref PrivateSubnetB]
+      LaunchTemplate:
+        LaunchTemplateId: !Ref WebLaunchTemplate
+        Version: !GetAtt WebLaunchTemplate.LatestVersionNumber
+      TargetGroupARNs: [!Ref WebTargetGroup]
+      HealthCheckType: ELB
+      HealthCheckGracePeriod: 900
+      DefaultInstanceWarmup: 240
+      MetricsCollection: [{Granularity: 1Minute}]
+      Tags:
+        - {Key: Project, Value: !Ref Project, PropagateAtLaunch: true}
+
+  WebCpuTargetTracking:
+    Type: AWS::AutoScaling::ScalingPolicy
+    Properties:
+      AutoScalingGroupName: !Ref WebAutoScalingGroup
+      PolicyType: TargetTrackingScaling
+      TargetTrackingConfiguration:
+        PredefinedMetricSpecification: {PredefinedMetricType: ASGAverageCPUUtilization}
+        TargetValue: !Ref CpuTargetPercent
+
+  # ------------------------------------------------------------------ containers: ECR + ECS Fargate
+  EcrRepository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Sub "${Project}-gateway"
+      ImageScanningConfiguration: {ScanOnPush: true}
+      EmptyOnDelete: true
+      LifecyclePolicy:
+        LifecyclePolicyText: '{"rules":[{"rulePriority":1,"description":"keep the last 5 images","selection":{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":5},"action":{"type":"expire"}}]}'
+      Tags: [{Key: Project, Value: !Ref Project}]
+
+  EcsCluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: !Sub "${Project}-cluster"
+      Tags: [{Key: Project, Value: !Ref Project}]
+
+  FargateTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub "${Project}-fargate-tg"
+      VpcId: !Ref Vpc
+      Protocol: HTTP
+      Port: 8000
+      TargetType: ip
+      HealthCheckPath: /healthz
+      HealthCheckIntervalSeconds: 15
+      HealthyThresholdCount: 2
+      Matcher: {HttpCode: "200"}
+      TargetGroupAttributes:
+        - {Key: stickiness.enabled, Value: "true"}
+        - {Key: stickiness.type, Value: lb_cookie}
+        - {Key: deregistration_delay.timeout_seconds, Value: "30"}
+      Tags: [{Key: Project, Value: !Ref Project}]
+
+  FargateListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: 8080
+      Protocol: HTTP
+      DefaultActions: [{Type: forward, TargetGroupArn: !Ref FargateTargetGroup}]
+
+  GatewayTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub "${Project}-gateway"
+      Cpu: "1024"
+      Memory: "3072"
+      NetworkMode: awsvpc
+      RequiresCompatibilities: [FARGATE]
+      RuntimePlatform: {OperatingSystemFamily: LINUX, CpuArchitecture: X86_64}
+      ExecutionRoleArn: !GetAtt TaskExecutionRole.Arn
+      TaskRoleArn: !GetAtt TaskRole.Arn
+      ContainerDefinitions:
+        - Name: gateway
+          Image: !Sub "${EcrRepository.RepositoryUri}:latest"
+          Essential: true
+          PortMappings: [{ContainerPort: 8000, Protocol: tcp}]
+          Environment:
+            - {Name: AWS_REGION, Value: !Ref "AWS::Region"}
+            - {Name: S3_BUCKET, Value: !Ref DataBucket}
+            - {Name: LLM_BACKEND, Value: bedrock}
+            - {Name: BEDROCK_MODEL_ID, Value: !Ref BedrockModelId}
+            - {Name: CW_NAMESPACE, Value: SemCache}
+            - {Name: SERVICE_NAME, Value: gateway-fargate}
+          Secrets:
+            - {Name: SEMCACHE_API_KEY, ValueFrom: !Ref ApiKeySecret}
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref FargateLogGroup
+              awslogs-region: !Ref "AWS::Region"
+              awslogs-stream-prefix: gateway
+
+  EcsService:
+    Type: AWS::ECS::Service
+    DependsOn: [FargateListener, PrivateDefaultRoute]
+    Properties:
+      ServiceName: !Sub "${Project}-gateway"
+      Cluster: !Ref EcsCluster
+      LaunchType: FARGATE
+      DesiredCount: !Ref FargateDesiredCount
+      TaskDefinition: !Ref GatewayTaskDefinition
+      HealthCheckGracePeriodSeconds: 600
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          Subnets: [!Ref PrivateSubnetA, !Ref PrivateSubnetB]
+          SecurityGroups: [!Ref TaskSecurityGroup]
+      LoadBalancers:
+        - {ContainerName: gateway, ContainerPort: 8000, TargetGroupArn: !Ref FargateTargetGroup}
+      Tags: [{Key: Project, Value: !Ref Project}]
+
+  # ------------------------------------------------------------------ Lambda: stop the worker when idle
+  IdleStopperFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: IdleStopperLogGroup
+    Properties:
+      FunctionName: !Sub "${Project}-idle-stopper"
+      Description: Stops the batch worker when it has been idle (low CPU, no running pipeline) for IDLE_MINUTES
+      Runtime: python3.13
+      Handler: index.handler
+      Timeout: 60
+      MemorySize: 128
+      Role: !GetAtt IdleStopperRole.Arn
+      Environment:
+        Variables:
+          PROJECT: !Ref Project
+          IDLE_MINUTES: !Ref IdleStopMinutes
+          CPU_THRESHOLD: "10"
+          NAMESPACE: SemCache
+      Code:
+        ZipFile: |
+          import datetime, json, os
+          import boto3
+
+          ec2 = boto3.client("ec2")
+          cw = boto3.client("cloudwatch")
+          IDLE = int(os.environ["IDLE_MINUTES"])
+          CPU = float(os.environ["CPU_THRESHOLD"])
+
+          def stat(namespace, metric, iid, start, end):
+              d = cw.get_metric_statistics(Namespace=namespace, MetricName=metric,
+                                           Dimensions=[{"Name": "InstanceId", "Value": iid}],
+                                           StartTime=start, EndTime=end, Period=300, Statistics=["Maximum"])
+              return max((p["Maximum"] for p in d["Datapoints"]), default=None)
+
+          def handler(event, context):
+              now = datetime.datetime.now(datetime.timezone.utc)
+              start = now - datetime.timedelta(minutes=IDLE)
+              res = ec2.describe_instances(Filters=[
+                  {"Name": "tag:Project", "Values": [os.environ["PROJECT"]]},
+                  {"Name": "tag:Role", "Values": ["worker"]},
+                  {"Name": "instance-state-name", "Values": ["running"]}])
+              decisions = []
+              for r in res["Reservations"]:
+                  for i in r["Instances"]:
+                      iid = i["InstanceId"]
+                      up_min = (now - i["LaunchTime"]).total_seconds() / 60
+                      cpu = stat("AWS/EC2", "CPUUtilization", iid, start, now)
+                      busy = stat(os.environ["NAMESPACE"], "PipelineRunning", iid, start, now)
+                      if up_min < IDLE:
+                          action = "keep (started %.0f min ago)" % up_min
+                      elif busy:
+                          action = "keep (pipeline running)"
+                      elif cpu is not None and cpu < CPU:
+                          ec2.stop_instances(InstanceIds=[iid])
+                          action = "STOPPED (max CPU %.1f%% < %.0f%% for %d min)" % (cpu, CPU, IDLE)
+                      else:
+                          action = "keep (max CPU %s%%)" % (None if cpu is None else round(cpu, 1))
+                      d = {"instance": iid, "uptime_min": round(up_min), "max_cpu": cpu,
+                           "pipeline_running": bool(busy), "action": action}
+                      print(json.dumps(d))
+                      decisions.append(d)
+              return {"checked": len(decisions), "decisions": decisions}
+      Tags: [{Key: Project, Value: !Ref Project}]
+
+  IdleStopperSchedule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub "${Project}-idle-stopper-every-15-min"
+      ScheduleExpression: rate(15 minutes)
+      State: ENABLED
+      Targets: [{Arn: !GetAtt IdleStopperFunction.Arn, Id: idle-stopper}]
+
+  IdleStopperPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref IdleStopperFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt IdleStopperSchedule.Arn
+
+  # ------------------------------------------------------------------ monitoring
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "${Project}-alarms"
+      Tags: [{Key: Project, Value: !Ref Project}]
+
+  AlarmEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlarmEmail
+    Properties: {TopicArn: !Ref AlarmTopic, Protocol: email, Endpoint: !Ref AlarmEmail}
+
+  UnhealthyTargetsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${Project}-unhealthy-gateway-targets"
+      AlarmDescription: At least one gateway instance behind the ALB failed its /healthz check for 3 minutes
+      Namespace: AWS/ApplicationELB
+      MetricName: UnHealthyHostCount
+      Dimensions:
+        - {Name: TargetGroup, Value: !GetAtt WebTargetGroup.TargetGroupFullName}
+        - {Name: LoadBalancer, Value: !GetAtt LoadBalancer.LoadBalancerFullName}
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+
+  HighLatencyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${Project}-gateway-p90-latency-high"
+      AlarmDescription: 90th-percentile response time of the gateway above 3 s for 3 minutes
+      Namespace: AWS/ApplicationELB
+      MetricName: TargetResponseTime
+      Dimensions:
+        - {Name: TargetGroup, Value: !GetAtt WebTargetGroup.TargetGroupFullName}
+        - {Name: LoadBalancer, Value: !GetAtt LoadBalancer.LoadBalancerFullName}
+      ExtendedStatistic: p90
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 3
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+
+  GatewayErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${Project}-gateway-5xx"
+      AlarmDescription: More than 5 HTTP 5xx answers from the gateway targets in 5 minutes
+      Namespace: AWS/ApplicationELB
+      MetricName: HTTPCode_Target_5XX_Count
+      Dimensions:
+        - {Name: LoadBalancer, Value: !GetAtt LoadBalancer.LoadBalancerFullName}
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub "${Project}-dashboard"
+      DashboardBody: !Sub
+        - |
+          {"widgets":[
+           {"type":"text","x":0,"y":0,"width":24,"height":2,"properties":{"markdown":"## Semantic cache gateway (${Project}) - ALB ${AlbName}, Auto Scaling group ${Project}-web-asg, worker ${Worker}"}},
+           {"type":"metric","x":0,"y":2,"width":8,"height":6,"properties":{"title":"Requests through the ALB (per minute)","region":"${AWS::Region}","stat":"Sum","period":60,"view":"timeSeries",
+             "metrics":[["AWS/ApplicationELB","RequestCount","LoadBalancer","${AlbFull}",{"label":"all requests"}]]}},
+           {"type":"metric","x":8,"y":2,"width":8,"height":6,"properties":{"title":"Gateway response time (ALB target)","region":"${AWS::Region}","period":60,"view":"timeSeries",
+             "metrics":[["AWS/ApplicationELB","TargetResponseTime","TargetGroup","${WebTgFull}","LoadBalancer","${AlbFull}",{"stat":"p50","label":"p50"}],["...",{"stat":"p90","label":"p90"}]]}},
+           {"type":"metric","x":16,"y":2,"width":8,"height":6,"properties":{"title":"Web Auto Scaling group: instances and CPU","region":"${AWS::Region}","period":60,"view":"timeSeries",
+             "metrics":[["AWS/AutoScaling","GroupInServiceInstances","AutoScalingGroupName","${Project}-web-asg",{"stat":"Maximum","label":"in service"}],
+                        [".","GroupDesiredCapacity",".",".",{"stat":"Maximum","label":"desired"}],
+                        ["AWS/EC2","CPUUtilization","AutoScalingGroupName","${Project}-web-asg",{"stat":"Average","label":"avg CPU %","yAxis":"right"}]]}},
+           {"type":"metric","x":0,"y":8,"width":8,"height":6,"properties":{"title":"Cache hits vs LLM calls (SemCache)","region":"${AWS::Region}","stat":"Sum","period":60,"view":"timeSeries",
+             "metrics":[["SemCache","CacheHits","Service","gateway",{"label":"cache hits"}],[".","LLMCalls",".",".",{"label":"LLM calls (Bedrock)"}],[".","Errors",".",".",{"label":"errors"}]]}},
+           {"type":"metric","x":8,"y":8,"width":8,"height":6,"properties":{"title":"Server latency: hit vs LLM (ms)","region":"${AWS::Region}","stat":"Average","period":60,"view":"timeSeries",
+             "metrics":[["SemCache","HitLatencyMs","Service","gateway",{"label":"cache hit"}],[".","LLMLatencyMs",".",".",{"label":"LLM call"}]]}},
+           {"type":"metric","x":16,"y":8,"width":8,"height":6,"properties":{"title":"Money: spent on Bedrock vs saved by the cache (USD)","region":"${AWS::Region}","stat":"Sum","period":300,"view":"timeSeries",
+             "metrics":[["SemCache","CostSpentUSD","Service","gateway",{"label":"spent"}],[".","CostSavedUSD",".",".",{"label":"saved"}]]}},
+           {"type":"metric","x":0,"y":14,"width":8,"height":6,"properties":{"title":"Healthy / unhealthy gateway targets","region":"${AWS::Region}","stat":"Maximum","period":60,"view":"timeSeries",
+             "metrics":[["AWS/ApplicationELB","HealthyHostCount","TargetGroup","${WebTgFull}","LoadBalancer","${AlbFull}",{"label":"healthy"}],[".","UnHealthyHostCount",".",".",".",".",{"label":"unhealthy"}]]}},
+           {"type":"metric","x":8,"y":14,"width":8,"height":6,"properties":{"title":"Batch worker CPU and pipeline heartbeat","region":"${AWS::Region}","period":300,"view":"timeSeries",
+             "metrics":[["AWS/EC2","CPUUtilization","InstanceId","${Worker}",{"stat":"Average","label":"worker CPU %"}],["SemCache","PipelineRunning","InstanceId","${Worker}",{"stat":"Maximum","label":"pipeline running","yAxis":"right"}]]}},
+           {"type":"alarm","x":16,"y":14,"width":8,"height":6,"properties":{"title":"Alarms","alarms":["${UnhealthyTargetsAlarm.Arn}","${HighLatencyAlarm.Arn}","${GatewayErrorsAlarm.Arn}"]}},
+           {"type":"log","x":0,"y":20,"width":24,"height":6,"properties":{"title":"Latest gateway requests (CloudWatch Logs Insights, /${Project}/app)","region":"${AWS::Region}","view":"table",
+             "query":"SOURCE '/${Project}/app' | fields @timestamp, source, served_by, similarity, latency_ms.total, prompt | filter ispresent(source) | sort @timestamp desc | limit 20"}}
+          ]}
+        - AlbFull: !GetAtt LoadBalancer.LoadBalancerFullName
+          AlbName: !GetAtt LoadBalancer.LoadBalancerName
+          WebTgFull: !GetAtt WebTargetGroup.TargetGroupFullName
+
+Outputs:
+  AlbUrl:
+    Description: Demo page and API of the EC2 Auto Scaling group
+    Value: !Sub "http://${LoadBalancer.DNSName}"
+  FargateUrl:
+    Description: Same gateway running as a Docker container on ECS Fargate
+    Value: !Sub "http://${LoadBalancer.DNSName}:8080"
+  BucketName:
+    Value: !Ref DataBucket
+  WorkerInstanceId:
+    Value: !Ref Worker
+  WebAutoScalingGroup:
+    Value: !Ref WebAutoScalingGroup
+  ApiKeySecretArn:
+    Value: !Ref ApiKeySecret
+  EcrRepositoryUri:
+    Value: !GetAtt EcrRepository.RepositoryUri
+  EcsCluster:
+    Value: !Ref EcsCluster
+  EcsService:
+    Value: !GetAtt EcsService.Name
+  DashboardUrl:
+    Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards/dashboard/${Project}-dashboard"
+  KeyPairId:
+    Value: !GetAtt KeyPair.KeyPairId
+  VpcId:
+    Value: !Ref Vpc
+  TeamPolicyArn:
+    Value: !Ref TeamPolicy

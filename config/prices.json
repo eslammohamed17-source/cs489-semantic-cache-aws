@@ -1,0 +1,16 @@
+{
+  "source": "AWS Price List API (aws pricing get-products, endpoint us-east-1): service AmazonBedrock usage types EUN1-NovaLite-input-tokens / -output-tokens and EUN1-NovaPro-*, service AmazonEC2 Linux on-demand shared tenancy, region eu-north-1",
+  "retrieved": "2026-12-18",
+  "currency": "USD",
+  "default_model": "amazon.nova-lite-v1:0",
+  "reference_models": ["amazon.nova-lite-v1:0", "amazon.nova-pro-v1:0"],
+  "models": {
+    "amazon.nova-lite-v1:0": {"input_per_1m": 0.065, "output_per_1m": 0.26, "usage_types": "EUN1-NovaLite-input-tokens 0.000065/1K, EUN1-NovaLite-output-tokens 0.00026/1K"},
+    "amazon.nova-pro-v1:0": {"input_per_1m": 0.87, "output_per_1m": 3.48, "usage_types": "EUN1-NovaPro-input-tokens 0.00087/1K, EUN1-NovaPro-output-tokens 0.00348/1K"}
+  },
+  "vm_size": "m7i-flex.large",
+  "vm_region": "eu-north-1",
+  "vm_hourly_usd": 0.10175,
+  "web_instance": "c7i-flex.large",
+  "web_hourly_usd": 0.09077
+}

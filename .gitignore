@@ -1,0 +1,12 @@
+# generated on the cloud (S3 results/<run>/) - not part of the source
+results/
+deliverables/
+data/
+logs/
+*.tar.gz
+__pycache__/
+.venv/
+.hf/
+# third-party slide helper scripts (optional; build_slides.js falls back without them)
+tools/
+config/report_private.json

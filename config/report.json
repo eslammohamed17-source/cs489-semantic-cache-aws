@@ -1,0 +1,16 @@
+{
+  "course": "CS489 Cloud Computing",
+  "phase": "Phase 2 - Working Prototype and Preliminary Results",
+  "title": "Semantic Caching for Reducing Cost and Latency in Cloud-Hosted LLM Applications",
+  "project_number": "Project 4",
+  "university": "October University for Modern Sciences and Arts (MSA)",
+  "supervisor": "Dr. Rabab Nabawy",
+  "team": [
+    {"name": "Eslam Mohamed", "id": "220345", "email": "",
+     "role": "AWS architecture and deployment (CloudFormation, VPC, EC2 Auto Scaling, ALB), monitoring, live demo"},
+    {"name": "Mazen Ibrahim", "id": "222047", "email": "",
+     "role": "Dataset preprocessing and S3 storage, baselines and proposed approach, experiments and report"}
+  ],
+  "submission_date": "19 December 2026",
+  "repository": "https://github.com/eslammohamed17-source/cs489-semantic-cache-aws"
+}

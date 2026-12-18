@@ -1,0 +1,9 @@
+# Gateway only (Docker image for ECS Fargate). torch is installed first from the CPU wheel index.
+numpy>=1.26,<2.3
+faiss-cpu>=1.8
+sentence-transformers>=3.0
+boto3>=1.35
+requests>=2.31
+fastapi>=0.110
+uvicorn[standard]>=0.29
+pandas>=2.1

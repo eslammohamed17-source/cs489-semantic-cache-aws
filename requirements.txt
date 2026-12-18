@@ -1,0 +1,20 @@
+# Installed on the EC2 instances by infra/aws/bootstrap.sh (torch is installed first from the CPU wheel index).
+# Exact versions used in each run are recorded in results/<run>/env_*.json and pip_freeze.txt.
+numpy>=1.26,<2.3
+pandas>=2.1
+pyarrow>=15
+scipy>=1.11
+faiss-cpu>=1.8
+sentence-transformers>=3.0
+datasets>=2.19
+accelerate>=0.30
+boto3>=1.35
+requests>=2.31
+fastapi>=0.110
+uvicorn[standard]>=0.29
+matplotlib>=3.8
+# report / slide generation on the worker
+python-docx>=1.1
+python-pptx>=0.6.23
+defusedxml>=0.7
+lxml>=5.0
