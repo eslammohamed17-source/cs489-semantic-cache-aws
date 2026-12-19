@@ -16,6 +16,32 @@ Everything in the demo runs on AWS (region eu-north-1, Stockholm). The laptop on
    ```
 
 4. Open the demo page `http://<AlbUrl>/` (stack output **AlbUrl**), paste the API key, press **Empty cache & reset counters**.
+5. If the EKS stack was deleted to save cost, recreate it about 20 minutes before: `bash infra/aws/eks.sh deploy`, then
+   `bash infra/aws/run-experiments.sh run-20261218-122747 "deploy_eks"`.
+
+## Presentation plan (10 minutes + 5 minutes of questions, 20 slides)
+
+The slides follow the required outline; each slide shows its section number above the title.
+
+| Slides | Required section | Who | Time |
+|---|---|---|---|
+| 1 | 1 Project title and team members | Eslam | 0:20 |
+| 2 | 2 Problem statement, objectives, motivation | Mazen | 0:40 |
+| 3 | 3 Related work and research gap | Mazen | 0:40 |
+| 4 | 4 Dataset description and source | Mazen | 0:30 |
+| 5–6 | 5 Methodology and implementation details | Mazen | 1:00 |
+| 7–8 | 6 Cloud platform and services (why chosen, IaaS / PaaS / SaaS / Serverless) | Eslam | 1:00 |
+| 9 | 7 Cloud architecture diagram | Eslam | 0:40 |
+| 10 | 8 Deployment (Infrastructure as Code) and **live demo** | Eslam | 1:40 |
+| 11 | 9 Security | Eslam | 0:40 |
+| 12–13 | 10 Scalability, reliability and monitoring | Eslam | 0:50 |
+| 14–16 | 11 Experimental setup, metrics, results, baseline comparison | Mazen | 1:00 |
+| 17 | 12 Discussion, limitations, future work | Mazen | 0:30 |
+| 18 | 13 Team roles and individual contributions | both | 0:15 |
+| 19–20 | 14 Conclusion · 15 References | Eslam | 0:15 |
+
+Speaker notes in the .pptx repeat what to say on each slide. During slide 10 run the live demo below (steps 5–6 and
+the `:8081/healthz` check); the console steps can be shown during questions.
 
 ## Demo script
 

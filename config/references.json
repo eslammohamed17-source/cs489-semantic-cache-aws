@@ -1,0 +1,12 @@
+[
+ "W. Gill, M. Elidrisi, P. Kalapatapu, A. Ahmed, A. Anwar, and M. A. Gulzar, “MeanCache: User-centric semantic caching for LLM web services,” in Proc. IEEE IPDPS, 2025, doi: 10.1109/IPDPS64566.2025.00117.",
+ "W. Gill et al., “Advancing semantic caching for LLMs with domain-specific embeddings and synthetic data,” arXiv:2504.02268, 2025.",
+ "S. Ghaffari, Z. Bahranifard, and M. Akbari, “An ensemble embedding approach for improving semantic caching performance in LLM-based systems,” arXiv:2507.07061, 2025.",
+ "X. Liu et al., “Semantic caching for low-cost LLM serving: From offline learning to online adaptation,” in Proc. IEEE INFOCOM, 2026, arXiv:2508.07675.",
+ "L. G. Schroeder et al., “vCache: Verified semantic prompt caching,” in Proc. ICLR, 2026, arXiv:2502.03771.",
+ "S. Iyer, N. Dandekar, and K. Csernai, Quora Question Pairs, Quora, 2017. [Online]. Available: https://huggingface.co/datasets/nyu-mll/glue",
+ "N. Reimers and I. Gurevych, “Sentence-BERT: Sentence embeddings using Siamese BERT-networks,” in Proc. EMNLP, 2019.",
+ "M. Douze et al., “The Faiss library,” arXiv:2401.08281, 2024.",
+ "Amazon Web Services, “Amazon Bedrock pricing” and “AWS Price List API,” 2026. [Online]. Available: https://aws.amazon.com/bedrock/pricing/. Accessed: Dec. 18, 2026.",
+ "Zilliz, “Yet another cache, but for ChatGPT” (GPTCache), Zilliz blog, 2023. [Online]. Available: https://zilliz.com/blog/Yet-another-cache-but-for-ChatGPT"
+]

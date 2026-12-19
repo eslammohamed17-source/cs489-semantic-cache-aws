@@ -159,7 +159,8 @@ def main():
 
     # ---- II. related work ---------------------------------------------------------------------
     R.h1("II. Related Work")
-    R.text("MeanCache [1] keeps a user-side semantic cache with federated learning and one fixed similarity threshold "
+    R.text("GPTCache [10], the most widely used open-source semantic cache, stores prompt embeddings in a vector "
+           "store and reuses an answer when the similarity passes one fixed threshold. MeanCache [1] keeps a user-side semantic cache with federated learning and one fixed similarity threshold "
            "(0.83); a fixed threshold gives no control over wrong answers. Gill et al. [2] fine-tune small embedding "
            "models for caching and show that they can beat much larger general models, but they evaluate pair "
            "classification rather than a deployed cache with cost and latency. Ghaffari et al. [3] combine several "
@@ -319,7 +320,9 @@ def main():
     R.text("Three baselines are run with the same code and data. No cache: every request calls the LLM (cost and "
            "latency reference). Exact-match cache: a cached answer is reused only when the normalised prompt text is "
            "identical. GPTCache-style semantic cache: off-the-shelf all-MiniLM-L6-v2 embeddings [7] with cosine "
-           "similarity and GPTCache's default threshold τ = 0.70 — the common practice that [1] and [5] criticise. In "
+           "similarity and one fixed threshold τ = 0.70, the value the GPTCache developers report as the best balance "
+           "between hits and correct answers [10] (the library's own default is 0.8) — the fixed-threshold practice that "
+           "[1] and [5] criticise. In "
            "every semantic variant the prompt is embedded, the nearest cached prompt is found with FAISS [8] "
            "(inner product on L2-normalised vectors) and its answer is returned when the similarity is at least τ.")
     R.h2("B. Proposed Approach")
@@ -453,7 +456,7 @@ def main():
                 [[cap] + ["–" if pd.isna(v) else pct(v) for v in tev.iloc[k, 1:]] for k, cap in enumerate(caps)],
                 [1260, 1260, 1260, 1260], font=7.5)
     R.h2("C. Discussion")
-    R.text(f"A fixed default threshold is the weakest point of simple semantic caches: τ = 0.70 reuses many answers but "
+    R.text(f"A fixed threshold is the weakest point of simple semantic caches: τ = 0.70 reuses many answers but "
            f"exceeds the oracle hit rate of {pct(prop.oracle_hit_rate)} (the share of test requests that have an equivalent "
            "question in the cache at all), so every hit beyond it is necessarily wrong. Choosing τ on held-out data with an "
            "explicit budget trades some savings for correctness in a controlled way. "
@@ -489,23 +492,7 @@ def main():
     R.table("Contribution of Each Team Member", ["Member", "ID", "Main Responsibilities"],
             [[m["name"], m["id"], m.get("role", "")] for m in team], [1500, 900, 2640], font=8)
     R.centered_heading("References")
-    refs = [
-        "W. Gill, M. Elidrisi, P. Kalapatapu, A. Ahmed, A. Anwar, and M. A. Gulzar, “MeanCache: User-centric semantic "
-        "caching for LLM web services,” in Proc. IEEE IPDPS, 2025, doi: 10.1109/IPDPS64566.2025.00117.",
-        "W. Gill et al., “Advancing semantic caching for LLMs with domain-specific embeddings and synthetic data,” "
-        "arXiv:2504.02268, 2025.",
-        "S. Ghaffari, Z. Bahranifard, and M. Akbari, “An ensemble embedding approach for improving semantic caching "
-        "performance in LLM-based systems,” arXiv:2507.07061, 2025.",
-        "X. Liu et al., “Semantic caching for low-cost LLM serving: From offline learning to online adaptation,” in Proc. "
-        "IEEE INFOCOM, 2026, arXiv:2508.07675.",
-        "L. G. Schroeder et al., “vCache: Verified semantic prompt caching,” in Proc. ICLR, 2026, arXiv:2502.03771.",
-        "S. Iyer, N. Dandekar, and K. Csernai, Quora Question Pairs, Quora, 2017. [Online]. Available: "
-        "https://huggingface.co/datasets/nyu-mll/glue",
-        "N. Reimers and I. Gurevych, “Sentence-BERT: Sentence embeddings using Siamese BERT-networks,” in Proc. EMNLP, 2019.",
-        "M. Douze et al., “The Faiss library,” arXiv:2401.08281, 2024.",
-        "Amazon Web Services, “Amazon Bedrock pricing” and “AWS Price List API,” 2026. [Online]. Available: "
-        "https://aws.amazon.com/bedrock/pricing/. Accessed: Dec. 18, 2026.",
-    ]
+    refs = json.loads((config.ROOT / "config" / "references.json").read_text(encoding="utf-8"))
     for k, ref in enumerate(refs, 1):
         R.reference(k, ref)
 
